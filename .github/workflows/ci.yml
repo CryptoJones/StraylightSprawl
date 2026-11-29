@@ -19,5 +19,28 @@ jobs:
       - name: Build
         run: cmake --build build --parallel 4
 
+      - name: Generate synthetic expert fixture
+        run: |
+          python3 - <<'PY'
+          import pathlib, random, struct
+
+          blob = 1_382_400
+          gu_scales = 1_228_800
+          d_scales = 1_331_200
+          experts = 12
+          path = pathlib.Path("pack/full/experts.bin")
+          path.parent.mkdir(parents=True, exist_ok=True)
+          rng = random.Random(42)
+          with path.open("wb") as f:
+              for i in range(experts):
+                  data = bytearray(rng.randbytes(blob))
+                  for off, count in ((gu_scales, 80), (d_scales, 20)):
+                      for b in range(count):
+                          value = struct.pack("<e", 0.05 + 0.001 * ((i + b) % 16))
+                          data[off + b * 2:off + b * 2 + 2] = value
+                  f.write(data)
+          print(f"wrote {path} ({path.stat().st_size} bytes)")
+          PY
+
       - name: Run unit tests
         run: ctest --test-dir build --output-on-failure --parallel 4
