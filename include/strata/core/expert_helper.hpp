@@ -36,6 +36,8 @@ public:
     virtual bool owns(int64_t index) const = 0;
     /// Whether this helper's cache holds (layer, expert) right now.
     virtual bool holds(int64_t layer, int32_t expert) const = 0;
+    /// Whether the in-flight launch writes reduced per-token rows via RemoteExpertOpt instead of `out`.
+    virtual bool reduced_launch() const { return false; }
     /// Waits for the helper and writes its rows into `out` (H floats per entry, at the entry's routed index).
     virtual bool finish(float* out, std::string& err) = 0;
 

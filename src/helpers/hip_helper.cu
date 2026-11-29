@@ -82,6 +82,7 @@ struct strata_helper_device {
     float* h_out = nullptr;              // pinned: max_entries * n_embd
     float* d_x = nullptr;
     float* d_out = nullptr;
+    float* d_sum = nullptr;              // reduced output: max_tokens * n_embd
     uint8_t* d_q8 = nullptr;
     float* d_scales = nullptr;
     void* d_scratch = nullptr;
@@ -89,6 +90,7 @@ struct strata_helper_device {
     void* h_meta = nullptr;              // pinned staging of the metadata
     Meta dm{}, hm{};
     int64_t cap = 0;                     // max_entries
+    int64_t red_cap = 0;                 // capacity in (n_tok * k) entries for reduction metadata
     // per launch
     int32_t n_entries = 0;
     bool pending = false;
@@ -101,15 +103,35 @@ struct strata_helper_device {
 };
 
 namespace {
+size_t align256(size_t bytes) { return (bytes + 255) / 256 * 256; }
+
 size_t meta_layout(int64_t cap, Meta& m, uint8_t* base) {
     size_t off = 0;
-    auto take = [&](size_t bytes) { uint8_t* p = base + off; off += (bytes + 255) / 256 * 256; return p; };
+    auto take = [&](size_t bytes) { uint8_t* p = base + off; off += align256(bytes); return p; };
     m.ptr = (unsigned long long*) take((size_t) cap * sizeof(unsigned long long));
     m.start = (int32_t*) take((size_t) (cap + 1) * sizeof(int32_t));
     m.dst = (int32_t*) take((size_t) cap * sizeof(int32_t));
     m.tok = (int32_t*) take((size_t) cap * sizeof(int32_t));
     m.count = (int32_t*) take(sizeof(int32_t));
     return off;
+}
+
+size_t red_meta_bytes(int64_t nk) {
+    return align256((size_t) nk * sizeof(int32_t)) + (size_t) nk * sizeof(float);
+}
+
+__global__ void reduce_experts_kernel(const float* parts, const int32_t* row, const float* weights,
+                                      int32_t n_tok, int32_t k, int64_t n_embd, float* sum) {
+    const int t = (int) blockIdx.y;
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tok || c >= n_embd) return;
+    float v = 0.0f;
+    const int64_t base = (int64_t) t * k;
+    for (int32_t j = 0; j < k; ++j) {
+        const int32_t r = row[base + j];
+        if (r >= 0) v += parts[(int64_t) r * n_embd + c] * weights[base + j];
+    }
+    sum[(int64_t) t * n_embd + c] = v;
 }
 
 int w_device_count(void) {
@@ -145,6 +167,7 @@ void release(strata_helper_device* d) {
         if (d->arena) cudaFree(d->arena);
         if (d->d_x) cudaFree(d->d_x);
         if (d->d_out) cudaFree(d->d_out);
+        if (d->d_sum) cudaFree(d->d_sum);
         if (d->d_q8) cudaFree(d->d_q8);
         if (d->d_scales) cudaFree(d->d_scales);
         if (d->d_scratch) cudaFree(d->d_scratch);
@@ -189,18 +212,22 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
     const size_t scratch = std::max<size_t>((size_t) strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) CAP, (int64_t) H, (int64_t) FF),
                                             strata::kernels::native_expert_scratch_bytes((int64_t) CAP, (int64_t) FF));
     Meta probe{}; d->meta_bytes = meta_layout((int64_t) CAP, probe, nullptr);
+    d->red_cap = std::max<int64_t>((int64_t) CAP, (int64_t) T * 16);
+    const size_t total_meta_bytes = d->meta_bytes + red_meta_bytes(d->red_cap);
+    const size_t out_rows = std::max(CAP, T);
     const bool ok =
         check(cudaMalloc((void**) &d->arena, off), "slot arena", err, cap) &&
         check(cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking), "stream", err, cap) &&
         check(cudaHostAlloc((void**) &d->h_x, T * H * sizeof(float), cudaHostAllocPortable), "input staging", err, cap) &&
-        check(cudaHostAlloc((void**) &d->h_out, CAP * H * sizeof(float), cudaHostAllocPortable), "result staging", err, cap) &&
-        check(cudaHostAlloc(&d->h_meta, d->meta_bytes, cudaHostAllocPortable), "metadata staging", err, cap) &&
+        check(cudaHostAlloc((void**) &d->h_out, out_rows * H * sizeof(float), cudaHostAllocPortable), "result staging", err, cap) &&
+        check(cudaHostAlloc(&d->h_meta, total_meta_bytes, cudaHostAllocPortable), "metadata staging", err, cap) &&
         check(cudaMalloc((void**) &d->d_x, T * H * sizeof(float)), "input", err, cap) &&
         check(cudaMalloc((void**) &d->d_out, CAP * H * sizeof(float)), "result", err, cap) &&
+        check(cudaMalloc((void**) &d->d_sum, T * H * sizeof(float)), "reduced result", err, cap) &&
         check(cudaMalloc((void**) &d->d_q8, CAP * (H / 32) * 36), "activation", err, cap) &&
         check(cudaMalloc((void**) &d->d_scales, CAP * (H / 32) * sizeof(float)), "activation scales", err, cap) &&
         check(cudaMalloc(&d->d_scratch, scratch), "scratch", err, cap) &&
-        check(cudaMalloc(&d->d_meta, d->meta_bytes), "group metadata", err, cap);
+        check(cudaMalloc(&d->d_meta, total_meta_bytes), "group metadata", err, cap);
     if (!ok) return 1;
     if (const char* t = std::getenv("STRATA_HELPER_TIMING"); t && t[0] == '1') {
         d->timing = true;
@@ -246,14 +273,48 @@ int w_verify_slot(strata_helper_device* d, int32_t slot, const uint8_t* blob, in
     return 0;
 }
 
-int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, size_t cap) {
+bool ensure_red_meta(strata_helper_device* d, int64_t nk, char* err, size_t cap) {
+    if (nk <= d->red_cap) return true;
+    DeviceScope scope(d->device);
+    if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed"), false;
+    if (!check(cudaStreamSynchronize(d->stream), "sync before meta grow", err, cap)) return false;
+    const size_t total = d->meta_bytes + red_meta_bytes(nk);
+    void* nh = nullptr;
+    void* nd = nullptr;
+    if (!check(cudaHostAlloc(&nh, total, cudaHostAllocPortable), "metadata staging grow", err, cap) ||
+        !check(cudaMalloc(&nd, total), "group metadata grow", err, cap)) {
+        if (nh) cudaFreeHost(nh);
+        return false;
+    }
+    if (d->h_meta) cudaFreeHost(d->h_meta);
+    if (d->d_meta) cudaFree(d->d_meta);
+    d->h_meta = nh;
+    d->d_meta = nd;
+    d->red_cap = nk;
+    meta_layout((int64_t) d->cap, d->dm, (uint8_t*) d->d_meta);
+    meta_layout((int64_t) d->cap, d->hm, (uint8_t*) d->h_meta);
+    return true;
+}
+
+int launch_grouped(strata_helper_device* d, const strata_helper_launch* L, const float* weights,
+                   const int32_t* orig_row, int32_t k, bool reduced, char* err, size_t cap) {
     if (!d || !L || !L->x || L->n_tok <= 0 || L->n_tok > d->max_tokens || L->n_entries < 0 || L->n_entries > d->max_entries ||
         L->n_groups < 0 || L->n_groups > d->max_entries)
         return fail(err, cap, std::string(kBackend) + " worker: a launch outside the opened bounds");
+    if (reduced && (k <= 0 || !weights || (L->n_entries > 0 && !orig_row)))
+        return fail(err, cap, std::string(kBackend) + " worker: bad begin_reduced arguments");
     d->n_entries = L->n_entries;
     d->pending = false;
-    if (L->n_entries == 0) { d->pending = true; return 0; }
     const size_t H = (size_t) d->n_embd;
+    if (L->n_entries == 0) {
+        if (reduced) std::memset(d->h_out, 0, (size_t) L->n_tok * H * sizeof(float));
+        d->pending = true;
+        return 0;
+    }
+    const int64_t nk = reduced ? L->n_tok * (int64_t) k : 0;
+    const size_t red_row_off = reduced ? align256((size_t) nk * sizeof(int32_t)) : 0;
+    const size_t meta_copy_bytes = d->meta_bytes + (reduced ? red_row_off + (size_t) nk * sizeof(float) : 0);
+    if (reduced && !ensure_red_meta(d, nk, err, cap)) return 1;
     const auto t_stage = std::chrono::steady_clock::now();
     std::memcpy(d->h_x, L->x, (size_t) L->n_tok * H * sizeof(float));
     // The S2 grouped kernels keep at most GMAX = 8 entries of a group and drop the rest without a word
@@ -285,6 +346,17 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
         d->hm.tok[i] = L->tok[i];
     }
     *d->hm.count = n_groups;
+    if (reduced) {
+        auto* h_row = (int32_t*) ((uint8_t*) d->h_meta + d->meta_bytes);
+        auto* h_w = (float*) ((uint8_t*) d->h_meta + d->meta_bytes + red_row_off);
+        std::fill(h_row, h_row + nk, -1);
+        for (int32_t i = 0; i < L->n_entries; ++i) {
+            const int32_t r = orig_row[i];
+            if (r < 0 || r >= nk) return fail(err, cap, std::string(kBackend) + " worker: orig_row index out of range");
+            h_row[r] = i;
+        }
+        std::memcpy(h_w, weights, (size_t) nk * sizeof(float));
+    }
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
     const cudaStream_t s = d->stream;
@@ -294,7 +366,7 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
         cudaEventRecord(d->ev[0], s);
     }
     if (!check(cudaMemcpyAsync(d->d_x, d->h_x, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, cap) ||
-        !check(cudaMemcpyAsync(d->d_meta, d->h_meta, d->meta_bytes, cudaMemcpyHostToDevice, s), "copy group metadata", err, cap))
+        !check(cudaMemcpyAsync(d->d_meta, d->h_meta, meta_copy_bytes, cudaMemcpyHostToDevice, s), "copy group metadata", err, cap))
         return 1;
     if (d->timing) cudaEventRecord(d->ev[1], s);
     if (d->native) {
@@ -308,12 +380,34 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
                                         n_groups, (int64_t) L->n_entries, d->d_q8, d->d_scales, d->d_scratch, d->d_out, s);
     }
     if (!check(cudaGetLastError(), "expert kernels", err, cap)) return 1;
-    if (d->timing) cudaEventRecord(d->ev[2], s);
-    if (!check(cudaMemcpyAsync(d->h_out, d->d_out, (size_t) L->n_entries * H * sizeof(float), cudaMemcpyDeviceToHost, s), "copy results", err, cap))
-        return 1;
+    if (reduced) {
+        const auto* d_row = (const int32_t*) ((const uint8_t*) d->d_meta + d->meta_bytes);
+        const auto* d_w = (const float*) ((const uint8_t*) d->d_meta + d->meta_bytes + red_row_off);
+        reduce_experts_kernel<<<dim3((unsigned) ((H + 255) / 256), (unsigned) L->n_tok), 256, 0, s>>>(
+            d->d_out, d_row, d_w, (int32_t) L->n_tok, k, (int64_t) H, d->d_sum);
+        if (!check(cudaGetLastError(), "reduce kernel", err, cap)) return 1;
+        if (d->timing) cudaEventRecord(d->ev[2], s);
+        if (!check(cudaMemcpyAsync(d->h_out, d->d_sum, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyDeviceToHost, s),
+                   "copy reduced results", err, cap))
+            return 1;
+    } else {
+        if (d->timing) cudaEventRecord(d->ev[2], s);
+        if (!check(cudaMemcpyAsync(d->h_out, d->d_out, (size_t) L->n_entries * H * sizeof(float), cudaMemcpyDeviceToHost, s),
+                   "copy results", err, cap))
+            return 1;
+    }
     if (d->timing) cudaEventRecord(d->ev[3], s);
     d->pending = true;
     return 0;
+}
+
+int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, size_t cap) {
+    return launch_grouped(d, L, nullptr, nullptr, 0, false, err, cap);
+}
+
+int w_begin_reduced(strata_helper_device* d, const strata_helper_launch* L, const float* weights,
+                    const int32_t* orig_row, int32_t k, char* err, size_t cap) {
+    return launch_grouped(d, L, weights, orig_row, k, true, err, cap);
 }
 
 int w_finish(strata_helper_device* d, const float** rows, char* err, size_t cap) {
@@ -341,6 +435,7 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), kBackend,
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
+    STRATA_HELPER_CAP_REDUCE, w_begin_reduced,
 };
 }  // namespace
 

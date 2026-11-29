@@ -43,6 +43,7 @@ public:
     bool owns(int64_t index) const override { return owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const override { return cache_.slot_of(layer, expert) >= 0; }
+    bool reduced_launch() const override { return reduced_; }
     bool optimized_decode() const { return remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err) override;
     int64_t resident() const override { return cache_.resident(); }
@@ -67,6 +68,7 @@ public:
 private:
     friend class RemoteExpertOpt;
     RemoteExpertOpt* remote_opt_ = nullptr;
+    bool reduced_ = false;
     int device_ = -1;
     int64_t n_expert_ = 0;
     int32_t groups_ = 0;

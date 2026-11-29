@@ -3734,13 +3734,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return;
         }
     }
+    bool reduced_row[kMaxWindowEntries];
     if (d.remote_count > 0) {
+        std::fill(reduced_row, reduced_row + n, false);
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r) {
             if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
-            for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
+            const bool red = d.remote[r]->reduced_launch();
+            for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) { kind[i] = 2; reduced_row[i] = red; }
         }
     }
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
@@ -3807,8 +3810,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 else ++d.offload_entries;                       // #588: PCIe or another GPU
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
+                // reduced helper: RemoteExpertOpt::copy_rows zeroes masked rows on the GPU without reading `out`;
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
-                if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
+                if (!((kind[i] == 2 && ((d.peer != nullptr && d.peer->launched_direct()) ||
+                                        (d.remote_count > 0 && reduced_row[i]))) ||
                       (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
                     std::memset(row, 0, (size_t) H * sizeof(float));
                 continue;

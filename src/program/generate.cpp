@@ -2877,10 +2877,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --helper-device and --expert-cache-helper must not be negative\n");
         return 2;
     }
-    if (o.remote_expert_opt && o.expert_cache_helper > 0) {
-        std::fprintf(stderr, "strata generate: --remote-expert-opt does not cover a --helper-worker tier\n");
-        return 2;
-    }
     if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
         std::fprintf(stderr, "strata generate: --expert-cache-remote-placement must be stripe or layer\n");
         return 2;
@@ -3019,6 +3015,11 @@ int main(int argc, char** argv) {
     if (foreign_helper) {
         helper_lib = strata::core::HelperWorkerLibrary::load(o.helper_worker, err);
         if (!helper_lib) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+        if (o.remote_expert_opt && !helper_lib->supports_reduce()) {
+            std::fprintf(stderr, "strata generate: --remote-expert-opt requires a helper worker with reduce support (%s has none)\n",
+                         o.helper_worker.c_str());
+            return 2;
+        }
         double free_gib = 0;
         if (!strata::core::ForeignExperts::preflight(*helper_lib, o.helper_device, free_gib, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -5863,7 +5864,8 @@ int main(int argc, char** argv) {
     std::array<strata::core::RemoteExperts, 3> remote_experts;
     std::unique_ptr<strata::core::ForeignExperts> foreign;   // Frankenstein: the worker library's tier
     std::unique_ptr<strata::core::RemoteExpertOpt> remote_opt;
-    if (o.remote_expert_opt && o.expert_cache_remote[0] > 0) remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
+    if (o.remote_expert_opt && (o.expert_cache_remote[0] > 0 || foreign_helper))
+        remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
     // the helper buckets in order: CUDA1..3, then the foreign worker's device
     const std::array<int, 4> bucket_cap{o.expert_cache_remote[0], o.expert_cache_remote[1], o.expert_cache_remote[2],
                                         foreign_helper ? o.expert_cache_helper : 0};
@@ -5961,6 +5963,10 @@ int main(int argc, char** argv) {
         if (foreign_helper) {
             foreign = std::make_unique<strata::core::ForeignExperts>();
             foreign->set_shadow(o.helper_shadow);
+            if (remote_opt) {
+                remote_opt->attach_external(*foreign);
+                foreign->set_remote_expert_opt(remote_opt.get());
+            }
             if (!foreign->open(helper_lib, o.helper_device, helper_label, o.expert_cache_helper, g.n_layers, g.n_expert,
                                by_device[3], xcache, *srcp, claimed, err, o.expert_cache_helper_auto)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());

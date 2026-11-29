@@ -1,10 +1,12 @@
 // src/core/foreign_experts.cpp - Frankenstein: the host side of a helper tier behind the worker C ABI.
 #include "strata/core/foreign_experts.hpp"
+#include "strata/core/remote_expert_opt.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
@@ -60,9 +62,10 @@ std::unique_ptr<HelperWorkerLibrary> HelperWorkerLibrary::load(const std::string
               std::to_string(STRATA_HELPER_ABI_VERSION);
         return nullptr;
     }
-    if (api->struct_size < sizeof(strata_helper_api)) {
+    constexpr size_t kMinV1Size = offsetof(strata_helper_api, gib) + sizeof(api->gib);
+    if (api->struct_size < kMinV1Size) {
         err = "helper worker: " + path + " has a shorter API table than this engine (" +
-              std::to_string(api->struct_size) + " < " + std::to_string(sizeof(strata_helper_api)) + " bytes)";
+              std::to_string(api->struct_size) + " < " + std::to_string(kMinV1Size) + " bytes)";
         return nullptr;
     }
     const void* fns[] = {(const void*) api->device_count, (const void*) api->preflight, (const void*) api->open,
@@ -71,6 +74,10 @@ std::unique_ptr<HelperWorkerLibrary> HelperWorkerLibrary::load(const std::string
                          (const void*) api->gib};
     for (const void* f : fns) if (!f) { err = "helper worker: " + path + " leaves a required function null"; return nullptr; }
     lib->api_ = api;
+    if (api->struct_size >= offsetof(strata_helper_api, caps) + sizeof(api->caps))
+        lib->caps_ = api->caps;
+    if (api->struct_size >= offsetof(strata_helper_api, begin_reduced) + sizeof(api->begin_reduced))
+        lib->begin_reduced_ = api->begin_reduced;
     return lib;
 }
 
@@ -139,6 +146,8 @@ void ForeignExperts::close() {
     owned_.clear(); group_of_.clear(); group_id_.clear(); slot_.clear(); start_.clear(); tok_.clear();
     original_row_.clear();
     launched_ = false;
+    reduced_ = false;
+    n_tok_ = 0;
     lib_.reset();
 }
 
@@ -235,6 +244,8 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
     launched_ = false;
+    reduced_ = false;
+    n_tok_ = 0;
     if (n <= 0 || n > CAP || n_tok > strata::kernels::cpu::MAXT || k != 10 || layer < 0 || layer >= table_.n_layers() ||
         dev_ == nullptr) {
         err = label_ + " experts: invalid layer, routing width or window size";
@@ -287,10 +298,17 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
         launch.gu_type = fmt.gu_type;
         launch.d_type = fmt.d_type;
     }
-    if (call_failed(lib_->api().begin(dev_, &launch, errbuf_, sizeof errbuf_), "begin", err)) return false;
+    const bool reduce = remote_opt_ && remote_opt_->active() && !shadow_ && supports_reduce();
+    const int rc = reduce
+        ? lib_->begin_reduced_fn()(dev_, &launch, remote_opt_->weights(), original_row_.data(),
+                                   (int32_t) k, errbuf_, sizeof errbuf_)
+        : lib_->api().begin(dev_, &launch, errbuf_, sizeof errbuf_);
+    if (call_failed(rc, reduce ? "begin_reduced" : "begin", err)) return false;
     launched_ = true;
+    reduced_ = reduce;
+    n_tok_ = (int32_t) n_tok;
     ++launched_layers_;
-    const uint64_t compact = (uint64_t) tok_.size() * strata::kernels::cpu::H * sizeof(float);
+    const uint64_t compact = (uint64_t) (reduce ? n_tok : (int64_t) tok_.size()) * strata::kernels::cpu::H * sizeof(float);
     returned_bytes_ += compact;
     full_row_bytes_ += (uint64_t) n * strata::kernels::cpu::H * sizeof(float);
     return true;
@@ -299,12 +317,19 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
 bool ForeignExperts::finish(float* out, std::string& err) {
     if (!launched_) return true;
     launched_ = false;
+    const bool was_reduced = reduced_;
+    reduced_ = false;
     const auto w0 = std::chrono::steady_clock::now();
     const float* rows = nullptr;
     const int rc = lib_->api().finish(dev_, &rows, errbuf_, sizeof errbuf_);
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
     if (call_failed(rc, "finish", err)) return false;
     if (!rows) { err = label_ + " experts: finish returned no rows"; return false; }
+    if (was_reduced) {
+        if (!remote_opt_) { err = label_ + " experts: reduced finish without RemoteExpertOpt"; return false; }
+        remote_opt_->accumulate_host(rows, n_tok_, owned_.data());
+        return true;
+    }
     constexpr size_t H = strata::kernels::cpu::H;
     for (size_t i = 0; i < original_row_.size(); ++i)
         std::memcpy(out + (size_t) original_row_[i] * H, rows + i * H, H * sizeof(float));
