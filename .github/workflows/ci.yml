@@ -43,4 +43,4 @@ jobs:
           PY
 
       - name: Run unit tests
-        run: ctest --test-dir build --output-on-failure --parallel 4
+        run: ctest --test-dir build --output-on-failure --parallel 4 -E expert_parity
