@@ -1,4 +1,5 @@
 #include "strata/core/remote_expert_opt.hpp"
+#include "strata/core/expert_helper.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -53,6 +54,10 @@ void RemoteExpertOpt::attach(RemoteExperts& remote) {
     peers_.push_back({&remote});
 }
 
+void RemoteExpertOpt::attach_external(IExpertHelper& helper) {
+    externals_.push_back(&helper);
+}
+
 bool RemoteExpertOpt::init(std::string& err) {
     void* mapped = nullptr;
     if (!check(cudaHostAlloc((void**) &h_sum_, MAXT * (H + K) * sizeof(float),
@@ -104,10 +109,15 @@ bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::s
                                   cudaMemcpyDeviceToHost, remote.stream_), err);
 }
 
+void RemoteExpertOpt::accumulate_host(const float* rows, int tokens, const uint8_t* owned) {
+    if (!rows || !owned || tokens <= 0 || !h_sum_ || !h_mask_) return;
+    for (int64_t i = 0; i < (int64_t) tokens * H; ++i) h_sum_[token_begin_ * H + i] += rows[i];
+    for (int i = 0; i < tokens * K; ++i)
+        h_mask_[token_begin_ * K + i] |= owned[(size_t) i] != 0;
+}
+
 void RemoteExpertOpt::accumulate(const RemoteExperts& remote) {
-    for (int64_t i = 0; i < tokens_ * H; ++i) h_sum_[token_begin_ * H + i] += remote.h_out_[i];
-    for (int i = 0; i < tokens_ * K; ++i)
-        h_mask_[token_begin_ * K + i] |= remote.owned_[(size_t) i] != 0;
+    accumulate_host(remote.h_out_, tokens_, remote.owned_.data());
 }
 
 void RemoteExpertOpt::copy_rows(float* dst, const float* src, int token_begin, int tokens,
@@ -130,13 +140,15 @@ void RemoteExpertOpt::combine(float* dst, float* scratch, int token_begin, int t
 bool RemoteExpertOpt::owns(int64_t layer, int32_t expert) const {
     for (const auto& p : peers_)
         if (p.remote->cache_.slot_of(layer, expert) >= 0) return true;
+    for (const IExpertHelper* ext : externals_)
+        if (ext->holds(layer, expert)) return true;
     return false;
 }
 
 bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<int32_t>& primary,
                      const std::vector<std::pair<int32_t, int32_t>>& pending, int max_swaps,
                      ExpertSource& source) {
-    if (max_swaps <= 0) return true;
+    if (max_swaps <= 0 || peers_.empty()) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     std::vector<uint8_t> resident(primary.size(), 0);
     for (size_t i = 0; i < primary.size(); ++i) resident[i] = primary[i] >= 0;
@@ -146,6 +158,14 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
         for (int32_t l = 0; l < (int32_t) r.layers_present_.size(); ++l)
             for (int32_t e = 0; e < r.n_expert_; ++e)
                 if (r.cache_.slot_of(l, e) >= 0) resident[(size_t) l * r.n_expert_ + e] = 1;
+    }
+    if (!externals_.empty()) {
+        const int32_t n_layers = (int32_t) peers_.front().remote->layers_present_.size();
+        const int64_t n_expert = peers_.front().remote->n_expert_;
+        for (const IExpertHelper* ext : externals_)
+            for (int32_t l = 0; l < n_layers; ++l)
+                for (int32_t e = 0; e < (int32_t) n_expert; ++e)
+                    if (ext->holds(l, e)) resident[(size_t) l * (size_t) n_expert + (size_t) e] = 1;
     }
     struct Swap { float gain; int32_t layer, in, out; };
     std::string err;

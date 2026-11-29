@@ -31,6 +31,7 @@ extern "C" {
 
 #define STRATA_HELPER_ABI_VERSION 1u
 #define STRATA_HELPER_ENTRY_SYMBOL "strata_helper_api_v1"
+#define STRATA_HELPER_CAP_REDUCE 1u
 
 /* One open device of one worker: opaque to the engine. */
 typedef struct strata_helper_device strata_helper_device;
@@ -94,6 +95,14 @@ typedef struct strata_helper_api {
 
     /* Device memory the open slots take, in GiB. */
     double (*gib)(strata_helper_device* dev);
+
+    /* Optional v1 tail: only read when `struct_size` covers each field. */
+    uint32_t caps;               /* STRATA_HELPER_CAP_* bitmask */
+    /* Like begin(), then reduces packed rows into n_tok * n_embd floats weighted by `weights` (n_tok * k);
+     * `orig_row` has n_entries indices in [0, n_tok * k).  finish() then returns n_tok * n_embd floats. */
+    int (*begin_reduced)(strata_helper_device* dev, const strata_helper_launch* launch,
+                         const float* weights, const int32_t* orig_row, int32_t k,
+                         char* err, size_t cap);
 } strata_helper_api;
 
 /* The one exported symbol of a worker library. */

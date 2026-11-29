@@ -20,9 +20,13 @@
 
 namespace strata::core {
 
+class RemoteExpertOpt;
+
 /// A loaded worker library.  One per path; several ForeignExperts may share it (several devices of one backend).
 class HelperWorkerLibrary {
 public:
+    using BeginReducedFn = int (*)(strata_helper_device*, const strata_helper_launch*, const float*,
+                                   const int32_t*, int32_t, char*, size_t);
     ~HelperWorkerLibrary();
     HelperWorkerLibrary(const HelperWorkerLibrary&) = delete;
     HelperWorkerLibrary& operator=(const HelperWorkerLibrary&) = delete;
@@ -31,11 +35,16 @@ public:
     const strata_helper_api& api() const { return *api_; }
     const std::string& path() const { return path_; }
     std::string backend() const { return api_->backend ? api_->backend : "?"; }
+    uint32_t caps() const { return caps_; }
+    bool supports_reduce() const { return (caps_ & STRATA_HELPER_CAP_REDUCE) != 0 && begin_reduced_ != nullptr; }
+    BeginReducedFn begin_reduced_fn() const { return begin_reduced_; }
 
 private:
     HelperWorkerLibrary() = default;
     void* handle_ = nullptr;
     const strata_helper_api* api_ = nullptr;
+    uint32_t caps_ = 0;
+    BeginReducedFn begin_reduced_ = nullptr;
     std::string path_;
 };
 
@@ -94,6 +103,9 @@ public:
     /// does (the CPU reference worker), a run must then be byte-identical to the same run without the worker.
     void set_shadow(bool on) { shadow_ = on; }
     bool shadow() const { return shadow_; }
+    void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; }
+    bool supports_reduce() const { return lib_ && lib_->supports_reduce(); }
+    bool reduced_launch() const override { return reduced_; }
     bool finish(float* out, std::string& err) override;
     int64_t resident() const override { return table_.resident(); }
     int64_t computed() const override { return computed_; }
@@ -126,7 +138,10 @@ private:
     // the current window's grouping
     std::vector<uint8_t> owned_;
     std::vector<int32_t> group_of_, group_id_, slot_, start_, tok_, original_row_;
+    RemoteExpertOpt* remote_opt_ = nullptr;
     bool launched_ = false;
+    bool reduced_ = false;
+    int32_t n_tok_ = 0;
 };
 
 }  // namespace strata::core

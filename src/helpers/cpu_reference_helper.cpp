@@ -44,6 +44,8 @@ struct strata_helper_device {
     bool native = false;
     // per-launch state
     std::vector<float> rows;          // n_entries * n_embd, the packed result
+    std::vector<float> reduced_rows;  // n_tok * n_embd, the reduced result
+    std::vector<int32_t> red_row;     // scratch: n_tok * k -> packed row index
     std::vector<float> x;             // the activation rows, copied at begin
     // native scratch, one row per token of the window: an expert is applied to ALL its tokens in one call, as the
     // pool's ExpertJobMulti does - some gate/up types take a multi-token kernel from native_gu_mt_min tokens on,
@@ -60,6 +62,7 @@ struct strata_helper_device {
     ActQ act_q{};
     ExpertScratch ws{};
     bool pending = false;
+    bool reduced = false;
     std::string pending_err;
 };
 
@@ -95,6 +98,7 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
         dev->total += bytes;
     }
     dev->rows.assign((size_t) (p->max_entries * p->n_embd), 0.0f);
+    dev->reduced_rows.assign((size_t) (p->max_tokens * p->n_embd), 0.0f);
     dev->x.assign((size_t) (p->max_tokens * p->n_embd), 0.0f);
     dev->act.assign((size_t) p->max_tokens * kNativeActBytes, 0);
     dev->hq.assign((size_t) p->max_tokens * kNativeHBytes, 0);
@@ -222,7 +226,39 @@ int w_begin(strata_helper_device* dev, const strata_helper_launch* L, char* err,
             }
         }
     }
+    dev->reduced = false;
     dev->pending = true;
+    return 0;
+}
+
+int w_begin_reduced(strata_helper_device* dev, const strata_helper_launch* L, const float* weights,
+                    const int32_t* orig_row, int32_t k, char* err, size_t cap) {
+    if (!dev || !L || k <= 0 || !weights || (L->n_entries > 0 && !orig_row))
+        return fail(err, cap, "cpu-reference: bad begin_reduced arguments");
+    if (L->n_entries < 0 || L->n_entries > dev->max_entries || L->n_tok <= 0 || L->n_tok > dev->max_tokens)
+        return fail(err, cap, "cpu-reference: a launch outside the opened bounds");
+    const int64_t nk = L->n_tok * (int64_t) k;
+    dev->red_row.assign((size_t) nk, -1);
+    for (int32_t i = 0; i < L->n_entries; ++i) {
+        const int32_t r = orig_row[i];
+        if (r < 0 || r >= nk) return fail(err, cap, "cpu-reference: orig_row index out of range");
+        dev->red_row[(size_t) r] = i;
+    }
+    const int rc = w_begin(dev, L, err, cap);
+    if (rc != 0) return rc;
+    const int64_t embd = dev->n_embd;
+    for (int64_t t = 0; t < L->n_tok; ++t) {
+        const int64_t base = t * (int64_t) k;
+        for (int64_t c = 0; c < embd; ++c) {
+            float v = 0.0f;
+            for (int32_t j = 0; j < k; ++j) {
+                const int32_t r = dev->red_row[(size_t) (base + j)];
+                if (r >= 0) v += dev->rows[(size_t) r * (size_t) embd + (size_t) c] * weights[(size_t) (base + j)];
+            }
+            dev->reduced_rows[(size_t) t * (size_t) embd + (size_t) c] = v;
+        }
+    }
+    dev->reduced = true;
     return 0;
 }
 
@@ -230,7 +266,7 @@ int w_finish(strata_helper_device* dev, const float** rows, char* err, size_t ca
     if (!dev || !rows) return fail(err, cap, "cpu-reference: bad finish arguments");
     if (!dev->pending) return fail(err, cap, "cpu-reference: finish without a begin");
     dev->pending = false;
-    *rows = dev->rows.data();
+    *rows = dev->reduced ? dev->reduced_rows.data() : dev->rows.data();
     return 0;
 }
 
@@ -240,6 +276,7 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), "cpu-reference",
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
+    STRATA_HELPER_CAP_REDUCE, w_begin_reduced,
 };
 }  // namespace
 

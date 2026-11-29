@@ -5,6 +5,8 @@
 // A launch with real experts is the engine's end-to-end check (bit-identical tokens with the worker enabled).
 #include "strata/core/foreign_experts.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -31,6 +33,11 @@ int main(int argc, char** argv) {
     check(lib->backend() == "cpu-reference", "backend name");
     const strata_helper_api& api = lib->api();
     check(api.abi_version == STRATA_HELPER_ABI_VERSION, "abi version");
+    check(offsetof(strata_helper_api, gib) + sizeof(api.gib) < sizeof(strata_helper_api),
+          "optional v1 tail extends beyond base v1 table");
+    check(lib->supports_reduce(), "cpu-reference supports_reduce");
+    check((lib->caps() & STRATA_HELPER_CAP_REDUCE) != 0 && lib->begin_reduced_fn() != nullptr,
+          "cpu-reference CAP_REDUCE and begin_reduced populated");
     check(api.device_count() == 1, "one device");
     double free_gib = 0;
     check(strata::core::ForeignExperts::preflight(*lib, 0, free_gib, err), "preflight device 0");
@@ -62,6 +69,112 @@ int main(int argc, char** argv) {
     const float* rows = nullptr;
     check(api.finish(dev, &rows, buf, sizeof buf) != 0, "finish without begin is refused");
     api.close(dev);
+
+    // begin_reduced vs j=0..k-1 FP32 oracle over unreduced begin() output (native Q8_0 blobs)
+    {
+        constexpr int64_t kH = 2560, kFF = 640;
+        constexpr int32_t kNTok = 3, kK = 10, kQ8Type = 8;
+        constexpr int64_t kGuRow = (kH / 32) * 34, kDRow = (kFF / 32) * 34;
+        constexpr int64_t kBlobBytes = 2 * kFF * kGuRow + kH * kDRow;
+        auto make_q8_blob = [&](uint32_t seed) {
+            std::vector<uint8_t> blob((size_t) kBlobBytes);
+            auto fill_blocks = [&](size_t off, int64_t rows, int64_t cols) {
+                const int64_t nb = cols / 32;
+                for (int64_t r = 0; r < rows; ++r) {
+                    for (int64_t b = 0; b < nb; ++b) {
+                        uint8_t* blk = blob.data() + off + (size_t) (r * nb + b) * 34;
+                        const uint16_t d = ((r + b + seed) & 1) ? 0x2c00u : 0xac00u; // +/- 0.0625
+                        std::memcpy(blk, &d, 2);
+                        for (int q = 0; q < 32; ++q) {
+                            const int32_t v = (int32_t) (((seed * 17 + r * 31 + b * 13 + q * 7) % 19) - 9);
+                            blk[2 + q] = (uint8_t) (int8_t) v;
+                        }
+                    }
+                }
+            };
+            fill_blocks(0, kFF, kH);
+            fill_blocks((size_t) (kFF * kGuRow), kFF, kH);
+            fill_blocks((size_t) (2 * kFF * kGuRow), kH, kFF);
+            return blob;
+        };
+        const std::vector<int64_t> r_sizes{kBlobBytes, kBlobBytes, kBlobBytes};
+        strata_helper_open_params rp{};
+        rp.n_slots = 3; rp.slot_bytes = r_sizes.data();
+        rp.max_entries = kNTok * kK; rp.max_tokens = kNTok; rp.n_embd = kH; rp.n_ff = kFF; rp.native = 1;
+        strata_helper_device* rdev = nullptr;
+        check(api.open(0, &rp, &rdev, buf, sizeof buf) == 0 && rdev != nullptr, "open native Q8_0 for reduce test");
+        if (rdev) {
+            for (int32_t s = 0; s < 3; ++s) {
+                auto blob = make_q8_blob((uint32_t) (s + 1));
+                check(api.fill_slot(rdev, s, blob.data(), kBlobBytes, buf, sizeof buf) == 0, "fill Q8_0 slot");
+            }
+            std::vector<float> x((size_t) (kNTok * kH));
+            for (size_t i = 0; i < x.size(); ++i)
+                x[i] = (float) ((int) (i % 29) - 14) * 0.05f;
+            std::vector<float> weights((size_t) (kNTok * kK));
+            for (size_t i = 0; i < weights.size(); ++i)
+                weights[i] = 0.05f + 0.03f * (float) ((i * 5) % 7);
+
+            // Token 0 has 3 entries (slots 0, 2, 1); Token 1 has 0 entries; Token 2 has 2 entries (slots 0, 1).
+            const int32_t g_slot[3] = {0, 1, 2};
+            const int32_t g_start[4] = {0, 2, 4, 5};
+            const int32_t g_tok[5] = {0, 2, 0, 2, 0};
+            const int32_t orig_row[5] = {1, 20, 8, 29, 4};
+
+            strata_helper_launch la{};
+            la.layer = 0; la.n_tok = kNTok; la.x = x.data();
+            la.n_groups = 3; la.slot = g_slot; la.start = g_start; la.tok = g_tok;
+            la.n_entries = 5; la.gu_type = kQ8Type; la.d_type = kQ8Type;
+
+            check(api.begin(rdev, &la, buf, sizeof buf) == 0, "unreduced begin for oracle");
+            const float* raw = nullptr;
+            check(api.finish(rdev, &raw, buf, sizeof buf) == 0 && raw != nullptr, "unreduced finish for oracle");
+            std::vector<float> unreduced(raw, raw + (size_t) la.n_entries * (size_t) kH);
+
+            int32_t map[kNTok * kK];
+            std::fill(map, map + kNTok * kK, -1);
+            for (int32_t i = 0; i < la.n_entries; ++i) map[orig_row[i]] = i;
+            std::vector<float> oracle((size_t) (kNTok * kH), 0.0f);
+            for (int32_t t = 0; t < kNTok; ++t) {
+                for (int64_t c = 0; c < kH; ++c) {
+                    float v = 0.0f;
+                    for (int32_t j = 0; j < kK; ++j) {
+                        const int32_t r = map[t * kK + j];
+                        if (r >= 0) v += unreduced[(size_t) r * (size_t) kH + (size_t) c] * weights[(size_t) (t * kK + j)];
+                    }
+                    oracle[(size_t) t * (size_t) kH + (size_t) c] = v;
+                }
+            }
+
+            check(api.begin_reduced(rdev, &la, weights.data(), orig_row, kK, buf, sizeof buf) == 0, "begin_reduced");
+            const float* red = nullptr;
+            check(api.finish(rdev, &red, buf, sizeof buf) == 0 && red != nullptr, "reduced finish");
+            check(red != nullptr && std::memcmp(red, oracle.data(), oracle.size() * sizeof(float)) == 0,
+                  "CPU begin_reduced matches j=0..k-1 FP32 oracle byte-for-byte");
+
+            // Zero-entry reduced launch must return zeroed n_tok * n_embd floats.
+            strata_helper_launch empty_la = la;
+            empty_la.n_groups = 0; empty_la.n_entries = 0;
+            const int32_t zero_start[1] = {0};
+            empty_la.start = zero_start;
+            check(api.begin_reduced(rdev, &empty_la, weights.data(), nullptr, kK, buf, sizeof buf) == 0,
+                  "begin_reduced with 0 entries");
+            const float* red_zero = nullptr;
+            check(api.finish(rdev, &red_zero, buf, sizeof buf) == 0 && red_zero != nullptr,
+                  "reduced finish with 0 entries");
+            const std::vector<float> zeros((size_t) (kNTok * kH), 0.0f);
+            check(red_zero != nullptr && std::memcmp(red_zero, zeros.data(), zeros.size() * sizeof(float)) == 0,
+                  "begin_reduced 0 entries returns zeros");
+
+            // Bad arguments are rejected.
+            const int32_t bad_orig[5] = {1, 20, 8, kNTok * kK, 4};
+            check(api.begin_reduced(rdev, &la, weights.data(), bad_orig, kK, buf, sizeof buf) != 0,
+                  "begin_reduced rejects out-of-range orig_row");
+            check(api.begin_reduced(rdev, &la, weights.data(), orig_row, 0, buf, sizeof buf) != 0,
+                  "begin_reduced rejects k <= 0");
+            api.close(rdev);
+        }
+    }
 
     // the host slot table: admission, lookup, layer presence
     strata::core::HelperSlotTable t;
