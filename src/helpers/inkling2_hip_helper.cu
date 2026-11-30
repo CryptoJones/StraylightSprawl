@@ -61,6 +61,15 @@ struct DeviceScope {
 
 } // anonymous namespace
 
+// One routed token of one expert. Weight and scale pointers are device addresses.
+struct ExpertEntry {
+    const strata::inkling2::NVFP4Block* gate_up;
+    const strata::inkling2::NVFP4Block* down;
+    const float* scales;   // [gate_up_scale, down_scale] in d_slot_scales
+    int32_t tok;
+    int32_t pad;
+};
+
 struct strata_helper_device {
     int device = -1;
     int64_t n_embd = 0;
@@ -85,10 +94,12 @@ struct strata_helper_device {
     // Router weights (FP32, device memory)
     float* d_router_weights = nullptr;   // n_embd * n_expert
 
-    // Intermediate buffers for expert computation (reused across launches)
-    float* d_gate_up = nullptr;          // 2 * n_ff_exp
-    float* d_ff = nullptr;               // n_ff_exp
-    float* d_expert_out = nullptr;       // n_embd
+    // Reused across launches. d_ff holds every entry's SITU hidden row.
+    // d_slot_scales is n_slots*2 floats uploaded once in fill_slot (never copied back).
+    float* d_ff = nullptr;               // max_entries * n_ff_exp
+    float* d_slot_scales = nullptr;      // n_slots * 2
+    ExpertEntry* d_entries = nullptr;
+    ExpertEntry* h_entries = nullptr;
 
     // Per-launch state
     int32_t n_entries = 0;
@@ -104,130 +115,167 @@ struct strata_helper_device {
 
 namespace {
 
+// Four waves, eight rows each: one launch covers every entry of every group.
+constexpr int kWaves = 4;
+constexpr int kRowsPerWave = 8;
+constexpr int kRowsPerBlock = kWaves * kRowsPerWave; // 32
+constexpr int kThreads = kWaves * 32;                // 128, wave32 on gfx1030
 size_t align256(size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-// HIP kernel implementations for Inkling 2 expert computation
-// These are ports of the CUDA kernels to HIP for AMD GPUs
+size_t expert_smem_bytes(int64_t n_act) {
+    return static_cast<size_t>(n_act) * sizeof(float);
+}
+
+// HIP kernel implementations for Inkling 2 expert computation.
+// One gate+SITU kernel and one down kernel cover every entry in the launch.
+// Dequant matches ggml: per-16 split-8, UE4M3 via ue4m3_to_float, column-major row dots.
 
 #if defined(STRATA_USE_HIP)
 
-// Import inkling2 types for convenience
 using namespace strata::inkling2;
 
-// Row-wise GEMV. weights are ggml order: n_out contiguous rows of n_in elements.
-// y[row] = dot(x, row). Dequant matches ggml dequantize_row_nvfp4.
-__global__ void matvec_nvfp4_kernel_hip(
-    const NVFP4Block* __restrict__ weights,
-    const float* __restrict__ x,
-    float* __restrict__ y,
-    int64_t n_out,
-    int64_t n_in)
-{
-    const int64_t row = blockIdx.x;
-    if (row >= n_out) return;
-
-    const int64_t n_blocks_per_row = n_in / kNVFP4BlockSize;
-    const int tid = threadIdx.x;
-
-    float partial_sum = 0.0f;
-    for (int64_t b = tid; b < n_blocks_per_row; b += blockDim.x) {
-        const NVFP4Block* w_block = weights + row * n_blocks_per_row + b;
-        const float* xb = x + b * kNVFP4BlockSize;
-        #pragma unroll
-        for (int i = 0; i < kNVFP4BlockSize; ++i) {
-            partial_sum += nvfp4_dequant_element(*w_block, i) * xb[i];
-        }
+// One NVFP4 block against 64 activations. Low nibbles of each 16, then the high nibbles.
+// One accumulator, so the add order matches the scalar dequant loop.
+__device__ float dot_one_block(const NVFP4Block* blk, const float* x) {
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(blk);
+    const uint32_t sd = w[0];
+    float partial = 0.f;
+    #pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        const float scale = ue4m3_to_float(static_cast<uint8_t>((sd >> (8 * sub)) & 0xFF));
+        const uint32_t q0 = w[1 + 2 * sub];
+        const uint32_t q1 = w[2 + 2 * sub];
+        const float* xs = x + sub * 16;
+        const uint8_t b0 = static_cast<uint8_t>(q0);
+        const uint8_t b1 = static_cast<uint8_t>(q0 >> 8);
+        const uint8_t b2 = static_cast<uint8_t>(q0 >> 16);
+        const uint8_t b3 = static_cast<uint8_t>(q0 >> 24);
+        const uint8_t b4 = static_cast<uint8_t>(q1);
+        const uint8_t b5 = static_cast<uint8_t>(q1 >> 8);
+        const uint8_t b6 = static_cast<uint8_t>(q1 >> 16);
+        const uint8_t b7 = static_cast<uint8_t>(q1 >> 24);
+        partial += scale * e2m1_to_float(b0 & 0xF) * xs[0];
+        partial += scale * e2m1_to_float(b1 & 0xF) * xs[1];
+        partial += scale * e2m1_to_float(b2 & 0xF) * xs[2];
+        partial += scale * e2m1_to_float(b3 & 0xF) * xs[3];
+        partial += scale * e2m1_to_float(b4 & 0xF) * xs[4];
+        partial += scale * e2m1_to_float(b5 & 0xF) * xs[5];
+        partial += scale * e2m1_to_float(b6 & 0xF) * xs[6];
+        partial += scale * e2m1_to_float(b7 & 0xF) * xs[7];
+        partial += scale * e2m1_to_float(b0 >> 4) * xs[8];
+        partial += scale * e2m1_to_float(b1 >> 4) * xs[9];
+        partial += scale * e2m1_to_float(b2 >> 4) * xs[10];
+        partial += scale * e2m1_to_float(b3 >> 4) * xs[11];
+        partial += scale * e2m1_to_float(b4 >> 4) * xs[12];
+        partial += scale * e2m1_to_float(b5 >> 4) * xs[13];
+        partial += scale * e2m1_to_float(b6 >> 4) * xs[14];
+        partial += scale * e2m1_to_float(b7 >> 4) * xs[15];
     }
-
-    __shared__ float sdata[64];
-    sdata[tid] = partial_sum;
-    __syncthreads();
-
-    for (int s = 32; s > 0; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] += sdata[tid + s];
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        y[row] = sdata[0];
-    }
+    return partial;
 }
 
-// Kernel: scale a vector by a scalar
-__global__ void scale_vector_kernel_hip(
-    float* __restrict__ x,
-    int64_t n,
-    float scale)
-{
-    const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= n) return;
-    x[tid] *= scale;
+__device__ float wave_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        v += __shfl_xor(v, off, 32);
+    return v;
 }
 
-// Kernel: SITU activation
-__global__ void situ_kernel_hip(
-    const float* __restrict__ x_gate,
-    const float* __restrict__ x_up,
-    float* __restrict__ out,
-    int64_t n,
+__device__ float dot_row(const NVFP4Block* row, const float* x, int n_blocks, int lane) {
+    float sum = 0.f;
+    for (int b = lane; b < n_blocks; b += 32)
+        sum += dot_one_block(row + b, x + b * kNVFP4BlockSize);
+    return wave_sum(sum);
+}
+
+__device__ float situ_one(float g, float u, float beta, float linear_beta) {
+    const float sigmoid_g = 1.0f / (1.0f + expf(-g));
+    return (beta * tanhf(g / beta) * sigmoid_g) * (linear_beta * tanhf(u / linear_beta));
+}
+
+// Grid (tiles, n_entries). Each block loads one token into LDS, then each wave
+// writes kRowsPerWave SITU outputs. Gate row i and up row n_ff+i share that token.
+__global__ void gate_situ_kernel(
+    const ExpertEntry* __restrict__ entries,
+    const float* __restrict__ xbase,
+    float* __restrict__ ff,
+    int n_ff,
+    int n_embd,
+    int n_blocks,
     float beta,
     float linear_beta)
 {
-    const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= n) return;
+    extern __shared__ float smem[];
+    const ExpertEntry e = entries[blockIdx.y];
+    const float* x = xbase + static_cast<int64_t>(e.tok) * n_embd;
+    float* sx = smem;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x)
+        sx[i] = x[i];
+    __syncthreads();
 
-    const float g = x_gate[tid];
-    const float u = x_up[tid];
-
-    // SITU: (beta * tanh(g/beta) * sigmoid(g)) * (linear_beta * tanh(u/linear_beta))
-    const float g_scaled = g / beta;
-    const float u_scaled = u / linear_beta;
-    const float sigmoid_g = 1.0f / (1.0f + expf(-g));
-
-    out[tid] = (beta * tanhf(g_scaled) * sigmoid_g) * (linear_beta * tanhf(u_scaled));
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float gu_scale = e.scales[0];
+    const NVFP4Block* gu = e.gate_up;
+    #pragma unroll 1
+    for (int r = 0; r < kRowsPerWave; ++r) {
+        const int row = static_cast<int>(blockIdx.x) * kRowsPerBlock + wave * kRowsPerWave + r;
+        if (row >= n_ff) continue;
+        const float g = dot_row(gu + static_cast<int64_t>(row) * n_blocks, sx, n_blocks, lane) * gu_scale;
+        const float u = dot_row(gu + static_cast<int64_t>(n_ff + row) * n_blocks, sx, n_blocks, lane) * gu_scale;
+        if (lane == 0)
+            ff[static_cast<int64_t>(blockIdx.y) * n_ff + row] = situ_one(g, u, beta, linear_beta);
+    }
 }
 
-// Debug kernel: dequantize a single NVFP4 block (64 elements) in ggml order.
-__global__ void dequant_block_debug_kernel(const NVFP4Block* block, float* out) {
-    const int tid = threadIdx.x;
-    if (tid >= 64) return;
-    out[tid] = nvfp4_dequant_element(*block, tid);
+// Grid (tiles, n_entries). Hidden row is in LDS; each wave writes kRowsPerWave outputs.
+__global__ void down_kernel(
+    const ExpertEntry* __restrict__ entries,
+    const float* __restrict__ ff,
+    float* __restrict__ out,
+    int n_embd,
+    int n_ff,
+    int n_blocks)
+{
+    extern __shared__ float smem[];
+    const int entry = static_cast<int>(blockIdx.y);
+    const ExpertEntry e = entries[entry];
+    const float* src = ff + static_cast<int64_t>(entry) * n_ff;
+    float* sh = smem;
+    for (int i = threadIdx.x; i < n_ff; i += blockDim.x)
+        sh[i] = src[i];
+    __syncthreads();
+
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float down_scale = e.scales[1];
+    const NVFP4Block* dn = e.down;
+    #pragma unroll 1
+    for (int r = 0; r < kRowsPerWave; ++r) {
+        const int row = static_cast<int>(blockIdx.x) * kRowsPerBlock + wave * kRowsPerWave + r;
+        if (row >= n_embd) continue;
+        const float y = dot_row(dn + static_cast<int64_t>(row) * n_blocks, sh, n_blocks, lane) * down_scale;
+        if (lane == 0)
+            out[static_cast<int64_t>(entry) * n_embd + row] = y;
+    }
 }
 
-// Public HIP API functions
-void dequant_block_debug(const NVFP4Block* block, float* out, cudaStream_t stream) {
-    dequant_block_debug_kernel<<<1, 64, 0, stream>>>(block, out);
-}
-
-void matvec_nvfp4_hip(const NVFP4Block* weights, const float* x, float* y,
-                      int64_t n_out, int64_t n_in, cudaStream_t stream) {
-    // 64 threads cover a row of any length; Inkling 2 Mini rows are 18 or 36 blocks.
-    matvec_nvfp4_kernel_hip<<<n_out, 64, 0, stream>>>(weights, x, y, n_out, n_in);
-}
-
-void scale_vector_hip(float* x, int64_t n, float scale, cudaStream_t stream) {
-    const int threads = 256;
-    const int blocks = (n + threads - 1) / threads;
-    scale_vector_kernel_hip<<<blocks, threads, 0, stream>>>(x, n, scale);
-}
-
-void situ_hip(const float* x_gate, const float* x_up, float* out, int64_t n,
-              float beta, float linear_beta, cudaStream_t stream) {
-    const int threads = 256;
-    const int blocks = (n + threads - 1) / threads;
-    situ_kernel_hip<<<blocks, threads, 0, stream>>>(x_gate, x_up, out, n, beta, linear_beta);
+void launch_expert_kernels(const ExpertEntry* entries, const float* x, float* ff, float* out,
+                           int n_entries, int n_ff, int n_embd, cudaStream_t stream) {
+    const int gu_tiles = (n_ff + kRowsPerBlock - 1) / kRowsPerBlock;
+    const int dn_tiles = (n_embd + kRowsPerBlock - 1) / kRowsPerBlock;
+    const size_t gu_smem = expert_smem_bytes(n_embd);
+    const size_t dn_smem = expert_smem_bytes(n_ff);
+    gate_situ_kernel<<<dim3(gu_tiles, n_entries), kThreads, gu_smem, stream>>>(
+        entries, x, ff, n_ff, n_embd, n_embd / kNVFP4BlockSize, kInkling2ActBeta, kInkling2ActLinearBeta);
+    down_kernel<<<dim3(dn_tiles, n_entries), kThreads, dn_smem, stream>>>(
+        entries, ff, out, n_embd, n_ff, n_ff / kNVFP4BlockSize);
 }
 
 #else
 
-// Non-HIP fallback (should not be used)
-void matvec_nvfp4_hip(const NVFP4Block* weights, const float* x, float* y,
-                      int64_t n_out, int64_t n_in, cudaStream_t stream) {}
-void scale_vector_hip(float* x, int64_t n, float scale, cudaStream_t stream) {}
-void situ_hip(const float* x_gate, const float* x_up, float* out, int64_t n,
-              float beta, float linear_beta, cudaStream_t stream) {}
+void launch_expert_kernels(const ExpertEntry*, const float*, float*, float*,
+                           int, int, int, cudaStream_t) {}
 
 #endif
 
@@ -265,11 +313,12 @@ void release(strata_helper_device* d) {
         if (d->d_x) cudaFree(d->d_x);
         if (d->d_out) cudaFree(d->d_out);
         if (d->d_router_weights) cudaFree(d->d_router_weights);
-        if (d->d_gate_up) cudaFree(d->d_gate_up);
         if (d->d_ff) cudaFree(d->d_ff);
-        if (d->d_expert_out) cudaFree(d->d_expert_out);
+        if (d->d_slot_scales) cudaFree(d->d_slot_scales);
+        if (d->d_entries) cudaFree(d->d_entries);
         if (d->h_x) cudaFreeHost(d->h_x);
         if (d->h_out) cudaFreeHost(d->h_out);
+        if (d->h_entries) cudaFreeHost(d->h_entries);
         for (cudaEvent_t& e : d->ev) if (e) cudaEventDestroy(e);
         if (d->stream) cudaStreamDestroy(d->stream);
     }
@@ -285,6 +334,12 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
     if (device < 0 || device >= n) return fail(err, cap, std::string(kBackend) + " worker: device is not visible");
 
     auto d = std::unique_ptr<strata_helper_device, void (*)(strata_helper_device*)>(new strata_helper_device(), release);
+    if (p->n_embd % strata::inkling2::kNVFP4BlockSize != 0 || p->n_ff % strata::inkling2::kNVFP4BlockSize != 0)
+        return fail(err, cap, std::string(kBackend) + " worker: NVFP4 rows must be a multiple of 64");
+    if (expert_smem_bytes(p->n_embd) > 48u * 1024u ||
+        expert_smem_bytes(p->n_ff) > 48u * 1024u)
+        return fail(err, cap, std::string(kBackend) + " worker: expert tile does not fit in shared memory");
+
     d->device = device;
     d->n_embd = p->n_embd;
     d->n_ff_exp = p->n_ff;
@@ -294,7 +349,6 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
 
     DeviceScope scope(device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: cudaSetDevice: " + cudaGetErrorString(scope.status));
-
     // Set up slot arena
     d->slot_off.resize((size_t) p->n_slots + 1);
     d->slot_bytes.assign(p->slot_bytes, p->slot_bytes + p->n_slots);
@@ -325,12 +379,17 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
         check(cudaMalloc((void**) &d->d_x, T * H * sizeof(float)), "input", err, cap) &&
         check(cudaMalloc((void**) &d->d_out, CAP * H * sizeof(float)), "result", err, cap) &&
         check(cudaMalloc((void**) &d->d_router_weights, H * d->n_expert * sizeof(float)), "router weights", err, cap) &&
-        // Intermediate buffers for expert computation (reused across launches)
-        check(cudaMalloc((void**) &d->d_gate_up, 2 * FF * sizeof(float)), "gate_up intermediate", err, cap) &&
-        check(cudaMalloc((void**) &d->d_ff, FF * sizeof(float)), "ff intermediate", err, cap) &&
-        check(cudaMalloc((void**) &d->d_expert_out, H * sizeof(float)), "expert_out intermediate", err, cap);
+        check(cudaMalloc((void**) &d->d_ff, CAP * FF * sizeof(float)), "hidden rows", err, cap) &&
+        check(cudaMalloc((void**) &d->d_slot_scales, (size_t) p->n_slots * 2 * sizeof(float)), "slot scales", err, cap) &&
+        check(cudaMalloc((void**) &d->d_entries, CAP * sizeof(ExpertEntry)), "entry table", err, cap) &&
+        check(cudaHostAlloc((void**) &d->h_entries, CAP * sizeof(ExpertEntry), cudaHostAllocPortable), "entry staging", err, cap);
 
     if (!ok) return 1;
+
+    std::vector<float> ones(static_cast<size_t>(p->n_slots) * 2, 1.0f);
+    if (!check(cudaMemcpy(d->d_slot_scales, ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice),
+               "init slot scales", err, cap))
+        return 1;
 
     if (const char* t = std::getenv("STRATA_HELPER_TIMING"); t && t[0] == '1') {
         d->timing = true;
@@ -352,7 +411,15 @@ int w_fill_slot(strata_helper_device* d, int32_t slot, const uint8_t* blob, int6
     if (!slot_ok(d, slot, bytes) || !blob) return fail(err, cap, std::string(kBackend) + " worker: fill of a bad slot or size");
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
-    return check(cudaMemcpy(d->arena + d->slot_off[(size_t) slot], blob, (size_t) bytes, cudaMemcpyHostToDevice), "fill", err, cap) ? 0 : 1;
+    if (!check(cudaMemcpy(d->arena + d->slot_off[(size_t) slot], blob, (size_t) bytes, cudaMemcpyHostToDevice), "fill", err, cap))
+        return 1;
+    // Companion scales sit after the weight bytes. Upload them once; launches read the device copy.
+    float scales[2] = {1.0f, 1.0f};
+    const size_t weight_bytes = strata::inkling2::nvfp4_expert_blob_bytes(d->n_embd, d->n_ff_exp);
+    if (static_cast<size_t>(bytes) >= weight_bytes + sizeof scales)
+        std::memcpy(scales, blob + weight_bytes, sizeof scales);
+    return check(cudaMemcpy(d->d_slot_scales + static_cast<size_t>(slot) * 2, scales, sizeof scales, cudaMemcpyHostToDevice),
+                 "slot scales", err, cap) ? 0 : 1;
 }
 
 int w_read_slot(strata_helper_device* d, int32_t slot, uint8_t* dst, int64_t bytes, char* err, size_t cap) {
@@ -386,11 +453,42 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
         return 0;
     }
 
+    if (!L->x || !L->slot || !L->start || !L->tok || L->n_groups <= 0)
+        return fail(err, cap, std::string(kBackend) + " worker: a launch with entries but no group tables");
+    if (L->start[0] != 0 || L->start[L->n_groups] != L->n_entries)
+        return fail(err, cap, std::string(kBackend) + " worker: group ranges do not cover the entries");
+
     const size_t H = (size_t) d->n_embd;
-    const size_t FF = (size_t) d->n_ff_exp;
     const auto t_stage = std::chrono::steady_clock::now();
 
     std::memcpy(d->h_x, L->x, (size_t) L->n_tok * H * sizeof(float));
+
+    // One descriptor per entry. Every token of a group shares that slot's weights and device scales.
+    const size_t gu_bytes = static_cast<size_t>(2 * d->n_ff_exp) * strata::inkling2::nvfp4_row_bytes(d->n_embd);
+    int32_t prev = 0;
+    for (int32_t g = 0; g < L->n_groups; ++g) {
+        if (L->start[g] != prev)
+            return fail(err, cap, std::string(kBackend) + " worker: group ranges overlap or leave a gap");
+        const int32_t slot = L->slot[g];
+        if (slot < 0 || static_cast<size_t>(slot) >= d->slot_bytes.size())
+            return fail(err, cap, std::string(kBackend) + " worker: a launch names a slot that does not exist");
+        const uint8_t* slot_ptr = d->arena + d->slot_off[static_cast<size_t>(slot)];
+        const auto* gate_up = reinterpret_cast<const strata::inkling2::NVFP4Block*>(slot_ptr);
+        const auto* down = reinterpret_cast<const strata::inkling2::NVFP4Block*>(slot_ptr + gu_bytes);
+        const float* scales = d->d_slot_scales + static_cast<size_t>(slot) * 2;
+        for (int32_t i = L->start[g]; i < L->start[g + 1]; ++i) {
+            const int32_t tok = L->tok[i];
+            if (tok < 0 || tok >= L->n_tok)
+                return fail(err, cap, std::string(kBackend) + " worker: an entry names a token outside the launch");
+            ExpertEntry& e = d->h_entries[i];
+            e.gate_up = gate_up;
+            e.down = down;
+            e.scales = scales;
+            e.tok = tok;
+            e.pad = 0;
+        }
+        prev = L->start[g + 1];
+    }
 
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
@@ -401,139 +499,26 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
         cudaEventRecord(d->ev[0], d->stream);
     }
 
-    if (!check(cudaMemcpyAsync(d->d_x, d->h_x, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyHostToDevice, d->stream), "copy input", err, cap))
+    if (!check(cudaMemcpyAsync(d->d_x, d->h_x, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyHostToDevice, d->stream), "copy input", err, cap) ||
+        !check(cudaMemcpyAsync(d->d_entries, d->h_entries, (size_t) L->n_entries * sizeof(ExpertEntry), cudaMemcpyHostToDevice, d->stream), "copy entries", err, cap))
         return 1;
 
-    // HIP implementation: run expert computation on GPU using HIP kernels
-    // For each group (slot/expert), for each token in that group:
-    //   1. gate_up = x @ gate_up_weights * gate_up_scale
-    //   2. h = SITU(gate, up)
-    //   3. out_e = h @ down_weights * down_scale
-    //   4. Store result
+    if (d->timing) cudaEventRecord(d->ev[1], d->stream);
 
-    // Use pre-allocated intermediate buffers from device struct (no per-launch allocation)
-    float* d_gate_up = d->d_gate_up;
-    float* d_ff = d->d_ff;
-    float* d_expert_out = d->d_expert_out;
+#if !defined(STRATA_USE_HIP)
+    return fail(err, cap, std::string(kBackend) + " worker: expert kernels were not built");
+#else
+    // Two kernels for the whole launch: gate+SITU for every entry, then down for every entry.
+    launch_expert_kernels(d->d_entries, d->d_x, d->d_ff, d->d_out, L->n_entries,
+                          static_cast<int>(d->n_ff_exp), static_cast<int>(d->n_embd), d->stream);
+    if (!check(cudaGetLastError(), "expert kernels", err, cap)) return 1;
+#endif
 
-    cudaError_t cuda_err = cudaSuccess;
-
-    // Zero output
-    cudaMemsetAsync(d->d_out, 0, (size_t) L->n_entries * H * sizeof(float), d->stream);
-
-    // For each group (each group corresponds to one expert/slot)
-    for (int32_t g = 0; g < L->n_groups; ++g) {
-        // For each token in this group
-        for (int32_t i = L->start[g]; i < L->start[g + 1]; ++i) {
-            // One slot is one (layer, expert) pair; every token routed to that expert shares it. The output
-            // row is indexed by i below, so the nibble/scale data must NOT be offset by the entry index.
-            const int32_t slot = L->slot[g];
-            if (slot < 0 || (size_t) slot >= d->slot_bytes.size()) {
-                cuda_err = cudaErrorInvalidValue;
-                goto cleanup;
-            }
-
-            // Get expert blob pointers from slot arena
-            const uint8_t* slot_ptr = d->arena + d->slot_off[(size_t) slot];
-            const strata::inkling2::NVFP4Block* gate_up_ptr = reinterpret_cast<const strata::inkling2::NVFP4Block*>(slot_ptr);
-            const size_t weight_bytes = strata::inkling2::nvfp4_expert_blob_bytes(d->n_embd, d->n_ff_exp);
-            const strata::inkling2::NVFP4Block* down_ptr = reinterpret_cast<const strata::inkling2::NVFP4Block*>(slot_ptr + strata::inkling2::nvfp4_row_bytes(2 * d->n_ff_exp) * d->n_embd);
-
-            // Companion scales are stored after the weight data as two F32 values:
-            // [gate_up_scale, down_scale]. The test packs them at the end of the slot.
-            // If the slot has extra bytes beyond the weight data, read the scales from there;
-            // otherwise default to 1.0.
-            float gate_up_scale = 1.0f;
-            float down_scale = 1.0f;
-            if (d->slot_bytes[(size_t) slot] >= (int64_t) weight_bytes + (int64_t) 2 * sizeof(float)) {
-                const float* scales_ptr = reinterpret_cast<const float*>(slot_ptr + weight_bytes);
-                // Scales are on device; copy to host for use in kernel launch args.
-                // Use a stack staging buffer and a synchronous D2H copy.
-                float h_scales[2] = {1.0f, 1.0f};
-                cudaMemcpy(h_scales, scales_ptr, sizeof(h_scales), cudaMemcpyDeviceToHost);
-                gate_up_scale = h_scales[0];
-                down_scale = h_scales[1];
-            }
-
-            const int32_t tok = L->tok[i];
-            if (tok < 0 || tok >= L->n_tok) {
-                cuda_err = cudaErrorInvalidValue;
-                goto cleanup;
-            }
-
-            const float* xt = d->d_x + (size_t) tok * H;
-            float* outt = d->d_out + (size_t) i * H;
-
-            // Step 1: gate and up. GGUF stores (2*n_ff) contiguous rows of n_embd.
-            // Row i < n_ff is gate[i]; row n_ff+i is up[i]. y[row] = dot(x, row).
-            matvec_nvfp4_hip(gate_up_ptr, xt, d_gate_up, 2 * d->n_ff_exp, d->n_embd, d->stream);
-
-            // Multiply by companion scale
-            scale_vector_hip(d_gate_up, 2 * d->n_ff_exp, gate_up_scale, d->stream);
-
-            // Debug: print gate_up values
-            if (const char* dbg = std::getenv("STRATA_HELPER_DEBUG"); dbg && dbg[0] == '1') {
-                cudaStreamSynchronize(d->stream);
-                std::vector<float> h_gate_up(2 * d->n_ff_exp);
-                cudaMemcpy(h_gate_up.data(), d_gate_up, 2 * d->n_ff_exp * sizeof(float), cudaMemcpyDeviceToHost);
-                std::fprintf(stderr, "HIP-DEBUG gate_up (first 5): ");
-                for (int dbg_i = 0; dbg_i < 5 && dbg_i < 2 * (int)d->n_ff_exp; ++dbg_i)
-                    std::fprintf(stderr, "%.3f ", h_gate_up[dbg_i]);
-                std::fprintf(stderr, "\n");
-            }
-
-            // Step 2: SITU activation
-            situ_hip(d_gate_up, d_gate_up + d->n_ff_exp, d_ff, d->n_ff_exp,
-                     strata::inkling2::kInkling2ActBeta, strata::inkling2::kInkling2ActLinearBeta, d->stream);
-
-            // Debug: print ff values
-            if (const char* dbg = std::getenv("STRATA_HELPER_DEBUG"); dbg && dbg[0] == '1') {
-                cudaStreamSynchronize(d->stream);
-                std::vector<float> h_ff(d->n_ff_exp);
-                cudaMemcpy(h_ff.data(), d_ff, d->n_ff_exp * sizeof(float), cudaMemcpyDeviceToHost);
-                std::fprintf(stderr, "HIP-DEBUG ff (first 5): ");
-                for (int dbg_i = 0; dbg_i < 5 && dbg_i < (int)d->n_ff_exp; ++dbg_i)
-                    std::fprintf(stderr, "%.3f ", h_ff[dbg_i]);
-                std::fprintf(stderr, "\n");
-            }
-
-            // Step 3: down projection. GGUF stores n_embd contiguous rows of n_ff.
-            // out[o] = dot(ff, row o).
-            matvec_nvfp4_hip(down_ptr, d_ff, d_expert_out, d->n_embd, d->n_ff_exp, d->stream);
-
-            // Multiply by companion scale
-            scale_vector_hip(d_expert_out, d->n_embd, down_scale, d->stream);
-
-            // Debug: print expert_out values
-            if (const char* dbg = std::getenv("STRATA_HELPER_DEBUG"); dbg && dbg[0] == '1') {
-                cudaStreamSynchronize(d->stream);
-                std::vector<float> h_expert_out(d->n_embd);
-                cudaMemcpy(h_expert_out.data(), d_expert_out, d->n_embd * sizeof(float), cudaMemcpyDeviceToHost);
-                std::fprintf(stderr, "HIP-DEBUG expert_out (first 5): ");
-                for (int dbg_i = 0; dbg_i < 5 && dbg_i < (int)d->n_embd; ++dbg_i)
-                    std::fprintf(stderr, "%.3f ", h_expert_out[dbg_i]);
-                std::fprintf(stderr, "\n");
-            }
-
-            // Step 4: Store result (already in d_out at the right position)
-            // Copy d_expert_out to outt
-            cudaMemcpyAsync(outt, d_expert_out, H * sizeof(float), cudaMemcpyDeviceToDevice, d->stream);
-        }
-    }
-
-    // Copy results to host
-    if (!check(cudaMemcpyAsync(d->h_out, d->d_out, (size_t) L->n_entries * H * sizeof(float), cudaMemcpyDeviceToHost, d->stream), "copy to host", err, cap)) {
-        cuda_err = cudaErrorMemoryAllocation;
-    }
-
-cleanup:
-    if (cuda_err != cudaSuccess) {
-        return fail(err, cap, std::string(kBackend) + " worker: CUDA error: " + cudaGetErrorString(cuda_err));
-    }
-
+    if (d->timing) cudaEventRecord(d->ev[2], d->stream);
+    if (!check(cudaMemcpyAsync(d->h_out, d->d_out, (size_t) L->n_entries * H * sizeof(float), cudaMemcpyDeviceToHost, d->stream), "copy to host", err, cap))
+        return 1;
     if (d->timing) cudaEventRecord(d->ev[3], d->stream);
     d->pending = true;
-
     return 0;
 }
 

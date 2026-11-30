@@ -228,7 +228,9 @@ int main() {
     }
     std::printf("\n");
 
-    void* handle = dlopen("./libstrata_helper_inkling2_hip.so", RTLD_NOW);
+    const char* helper_env = std::getenv("INKLING2_HELPER");
+    const char* helper_path = (helper_env && helper_env[0]) ? helper_env : "./libstrata_helper_inkling2_hip.so";
+    void* handle = dlopen(helper_path, RTLD_NOW);
     if (!handle) {
         std::fprintf(stderr, "Failed to load HIP helper: %s\n", dlerror());
         return 2;
@@ -279,7 +281,7 @@ int main() {
     params.n_slots = n_slots;
     params.slot_bytes = slot_bytes.data();
     params.max_entries = n_slots;
-    params.max_tokens = 1;
+    params.max_tokens = 2;
     params.n_embd = kNEmbd;
     params.n_ff = kNFFExp;
 
@@ -307,11 +309,13 @@ int main() {
         return 2;
     }
 
-    // One token. Values are small and deterministic so the dot is not a cancellation test.
+    // Two tokens. Values are small and deterministic so the dot is not a cancellation test.
+    // The first launch uses token 0 only. The second launch groups both tokens on one expert.
     const int64_t n_tok = 1;
-    std::vector<float> x(static_cast<size_t>(n_tok * kNEmbd));
+    std::vector<float> x(static_cast<size_t>(2 * kNEmbd));
     for (int64_t i = 0; i < kNEmbd; ++i) {
         x[static_cast<size_t>(i)] = 0.05f * std::sin(0.017f * static_cast<float>(i));
+        x[static_cast<size_t>(kNEmbd + i)] = 0.03f * std::cos(0.013f * static_cast<float>(i + 1));
     }
 
     std::vector<int32_t> slots(static_cast<size_t>(n_slots));
@@ -375,12 +379,46 @@ int main() {
     std::printf("first hip: %.6g %.6g %.6g\n", rows[0], rows[1], rows[2]);
     std::printf("first cpu: %.6g %.6g %.6g\n", cpu_out[0], cpu_out[1], cpu_out[2]);
     if (pass) {
-        std::printf("PASSED\n");
+        std::printf("PASSED single-token groups\n");
     } else {
-        std::printf("FAILED\n");
+        std::printf("FAILED single-token groups\n");
+    }
+
+    // One group owns two tokens of slot 0. The next group owns one token of slot 1.
+    int32_t batch_slots[2] = {0, 1};
+    int32_t batch_starts[3] = {0, 2, 3};
+    int32_t batch_toks[3] = {0, 1, 0};
+    strata_helper_launch batch = {};
+    batch.x = x.data();
+    batch.n_tok = 2;
+    batch.n_entries = 3;
+    batch.n_groups = 2;
+    batch.slot = batch_slots;
+    batch.start = batch_starts;
+    batch.tok = batch_toks;
+    std::printf("\nRunning grouped batch (slot0 x2 tokens, slot1 x1)...\n");
+    bool pass_batch = false;
+    float batch_rel = 0.0f;
+    int batch_fail = 0;
+    if (api->begin(dev, &batch, err_buf, sizeof(err_buf)) != 0) {
+        std::fprintf(stderr, "Batch begin failed: %s\n", err_buf);
+    } else if (api->finish(dev, &rows, err_buf, sizeof(err_buf)) != 0) {
+        std::fprintf(stderr, "Batch finish failed: %s\n", err_buf);
+    } else {
+        std::vector<float> batch_cpu(static_cast<size_t>(3 * kNEmbd), 0.0f);
+        const float* tok_ptr[3] = {x.data(), x.data() + kNEmbd, x.data()};
+        const int blob_i[3] = {0, 0, 1};
+        for (int i = 0; i < 3; ++i) {
+            cpu::compute_single_expert_ref(cpu_blobs[static_cast<size_t>(blob_i[i])], tok_ptr[i], kNEmbd, kNFFExp,
+                                           kInkling2ActBeta, kInkling2ActLinearBeta,
+                                           batch_cpu.data() + static_cast<size_t>(i * kNEmbd));
+        }
+        pass_batch = compare_arrays(rows, batch_cpu.data(), batch_cpu.size(), batch_rel, batch_fail);
+        std::printf("batch max_rel_err=%.6g failures=%d\n", batch_rel, batch_fail);
+        std::printf("%s grouped batch\n", pass_batch ? "PASSED" : "FAILED");
     }
 
     api->close(dev);
     dlclose(handle);
-    return pass ? 0 : 1;
+    return (pass && pass_batch) ? 0 : 1;
 }

@@ -7,19 +7,19 @@
 //   ./hip_oracle_helper_compare [--helper <path>] [--model <gguf>] [--block <idx>] [--expert <id>]
 //
 // Output: per-stage numbers (dequant weights, gate/up, SITU, down, output) for first divergent case.
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/inkling2_expert.hpp"
 #include "strata/inkling2_nvfp4.hpp"
 #include "strata/helper/strata_helper_abi.h"
 
 #include <dlfcn.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <iostream>
 #include <random>
 #include <string>
 #include <vector>
@@ -31,129 +31,6 @@ using namespace strata::inkling2;
 constexpr int64_t kNEmbd = 2304;
 constexpr int64_t kNFFExp = 1152;
 constexpr int64_t kNExpert = 128;
-
-// Minimal GGUF reader for extracting expert tensors
-struct GGUFTensor {
-    std::string name;
-    std::vector<uint64_t> dims;
-    uint32_t type;
-    uint64_t offset;
-};
-
-class GGUFReader {
-public:
-    explicit GGUFReader(const std::string& path) {
-        file_.reset(std::fopen(path.c_str(), "rb"));
-        if (!file_) throw std::runtime_error("Cannot open " + path);
-
-        // Read header
-        uint32_t magic;
-        std::fread(&magic, 4, 1, file_.get());
-        uint32_t version;
-        std::fread(&version, 4, 1, file_.get());
-        std::fread(&n_tensors_, 8, 1, file_.get());
-        uint64_t n_kv;
-        std::fread(&n_kv, 8, 1, file_.get());
-
-        // Skip KV pairs
-        for (uint64_t i = 0; i < n_kv; ++i) {
-            skip_string();
-            uint32_t value_type;
-            std::fread(&value_type, 4, 1, file_.get());
-            skip_value(value_type);
-        }
-
-        // Read tensor headers
-        uint64_t data_offset = std::ftell(file_.get());
-        for (uint64_t i = 0; i < n_tensors_; ++i) {
-            GGUFTensor t;
-            t.name = read_string();
-            uint32_t n_dims;
-            std::fread(&n_dims, 4, 1, file_.get());
-            t.dims.resize(n_dims);
-            for (uint32_t j = 0; j < n_dims; ++j) {
-                std::fread(&t.dims[j], 8, 1, file_.get());
-            }
-            std::fread(&t.type, 4, 1, file_.get());
-            std::fread(&t.offset, 8, 1, file_.get());
-            t.offset += data_offset;
-
-            // Align to 32 bytes
-            uint64_t pos = std::ftell(file_.get());
-            uint64_t alignment = 32;
-            if (pos % alignment != 0) {
-                std::fseek(file_.get(), alignment - (pos % alignment), SEEK_CUR);
-            }
-
-            tensors_[t.name] = t;
-        }
-    }
-
-    std::vector<uint8_t> read_tensor(const std::string& name) {
-        auto it = tensors_.find(name);
-        if (it == tensors_.end()) throw std::runtime_error("Tensor not found: " + name);
-
-        const auto& t = it->second;
-        std::fseek(file_.get(), t.offset, SEEK_SET);
-
-        size_t n_elements = 1;
-        for (auto d : t.dims) n_elements *= d;
-
-        size_t n_bytes = 0;
-        if (t.type == 40) { // NVFP4
-            n_bytes = (n_elements / 64) * 36;
-        } else if (t.type == 0) { // F32
-            n_bytes = n_elements * 4;
-        } else {
-            throw std::runtime_error("Unsupported tensor type: " + std::to_string(t.type));
-        }
-
-        std::vector<uint8_t> data(n_bytes);
-        std::fread(data.data(), 1, n_bytes, file_.get());
-        return data;
-    }
-
-private:
-    std::unique_ptr<FILE, decltype(&std::fclose)> file_{nullptr, &std::fclose};
-    uint64_t n_tensors_ = 0;
-    std::map<std::string, GGUFTensor> tensors_;
-
-    std::string read_string() {
-        uint64_t len;
-        std::fread(&len, 8, 1, file_.get());
-        std::string s(len, '\0');
-        std::fread(&s[0], 1, len, file_.get());
-        return s;
-    }
-
-    void skip_string() {
-        uint64_t len;
-        std::fread(&len, 8, 1, file_.get());
-        std::fseek(file_.get(), len, SEEK_CUR);
-    }
-
-    void skip_value(uint32_t type) {
-        switch (type) {
-            case 0: case 1: std::fseek(file_.get(), 1, SEEK_CUR); break;
-            case 2: case 3: std::fseek(file_.get(), 2, SEEK_CUR); break;
-            case 4: case 5: case 6: std::fseek(file_.get(), 4, SEEK_CUR); break;
-            case 7: std::fseek(file_.get(), 1, SEEK_CUR); break;
-            case 8: skip_string(); break;
-            case 9: {
-                uint32_t arr_type;
-                uint64_t arr_len;
-                std::fread(&arr_type, 4, 1, file_.get());
-                std::fread(&arr_len, 8, 1, file_.get());
-                for (uint64_t i = 0; i < arr_len; ++i) {
-                    if (arr_type == 8) skip_string();
-                    else skip_value(arr_type);
-                }
-                break;
-            }
-            case 10: case 11: case 12: std::fseek(file_.get(), 8, SEEK_CUR); break;
-        }
-    }
-};
 
 void print_array_stats(const float* arr, size_t n, const std::string& label) {
     if (n == 0) return;
@@ -211,28 +88,32 @@ int main(int argc, char** argv) {
     std::printf("Model: %s\n", model_path.c_str());
     std::printf("Block: %d, Expert: %d\n\n", block_idx, expert_id);
 
-    // Load GGUF and extract expert blobs
+    // Load GGUF and extract expert blobs. strata::GgufFile places tensor payloads
+    // after the header; companion F32 scales are packed into the helper slot.
     std::printf("Loading GGUF...\n");
-    GGUFReader reader(model_path);
+    strata::GgufFile reader(model_path);
 
-    std::string prefix = "blk." + std::to_string(block_idx) + ".";
-    auto gate_up_weight = reader.read_tensor(prefix + "ffn_gate_up_exps.weight");
-    auto gate_up_scale = reader.read_tensor(prefix + "ffn_gate_up_exps.scale");
-    auto down_weight = reader.read_tensor(prefix + "ffn_down_exps.weight");
-    auto down_scale = reader.read_tensor(prefix + "ffn_down_exps.scale");
+    const std::string prefix = "blk." + std::to_string(block_idx) + ".";
+    const strata::TensorInfo* gate_up_weight = reader.find(prefix + "ffn_gate_up_exps.weight");
+    const strata::TensorInfo* gate_up_scale = reader.find(prefix + "ffn_gate_up_exps.scale");
+    const strata::TensorInfo* down_weight = reader.find(prefix + "ffn_down_exps.weight");
+    const strata::TensorInfo* down_scale = reader.find(prefix + "ffn_down_exps.scale");
+    if (!gate_up_weight || !down_weight || !gate_up_scale || !down_scale) {
+        std::fprintf(stderr, "missing expert tensors for %s\n", prefix.c_str());
+        return 2;
+    }
 
     std::printf("Loaded expert blobs for block %d\n", block_idx);
 
-    // Extract this expert's blob
-    const size_t gu_row_bytes = (2 * kNFFExp / 64) * 36;
-    const size_t d_row_bytes = (kNEmbd / 64) * 36;
-    const size_t gu_blob_size = kNEmbd * gu_row_bytes;
-    const size_t d_blob_size = kNFFExp * d_row_bytes;
+    const size_t gu_blob_size = static_cast<size_t>(2 * kNFFExp) * nvfp4_row_bytes(kNEmbd);
+    const size_t d_blob_size = static_cast<size_t>(kNEmbd) * nvfp4_row_bytes(kNFFExp);
 
-    const uint8_t* gu_blob = gate_up_weight.data() + expert_id * gu_blob_size;
-    const uint8_t* d_blob = down_weight.data() + expert_id * d_blob_size;
-    float gu_scale = *reinterpret_cast<const float*>(gate_up_scale.data() + expert_id * 4);
-    float d_scale_val = *reinterpret_cast<const float*>(down_scale.data() + expert_id * 4);
+    const uint8_t* gu_blob = reader.tensor_data(*gate_up_weight) + static_cast<size_t>(expert_id) * gu_blob_size;
+    const uint8_t* d_blob = reader.tensor_data(*down_weight) + static_cast<size_t>(expert_id) * d_blob_size;
+    const float* gu_scales = reinterpret_cast<const float*>(reader.tensor_data(*gate_up_scale));
+    const float* d_scales = reinterpret_cast<const float*>(reader.tensor_data(*down_scale));
+    float gu_scale = gu_scales[expert_id];
+    float d_scale_val = d_scales[expert_id];
 
     std::printf("Expert %d: gate_up_scale=%.6f, down_scale=%.6f\n", expert_id, gu_scale, d_scale_val);
 
@@ -314,8 +195,9 @@ int main(int argc, char** argv) {
     }
     std::printf("Free memory: %.2f GiB\n", free_gib);
 
-    // Open device with one slot for this expert
-    std::vector<int64_t> slot_bytes_vec = {static_cast<int64_t>(gu_blob_size + d_blob_size)};
+    // Open device with one slot for this expert. Two floats of companion scale follow the weights.
+    const size_t slot_bytes = gu_blob_size + d_blob_size + 2 * sizeof(float);
+    std::vector<int64_t> slot_bytes_vec = {static_cast<int64_t>(slot_bytes)};
     strata_helper_open_params params;
     params.n_slots = 1;
     params.slot_bytes = slot_bytes_vec.data();
@@ -333,10 +215,12 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Fill slot with expert blob (gate_up + down concatenated)
-    std::vector<uint8_t> combined_blob(gu_blob_size + d_blob_size);
+    // Fill slot with expert blob (gate_up + down + companion scales).
+    std::vector<uint8_t> combined_blob(slot_bytes);
     std::memcpy(combined_blob.data(), gu_blob, gu_blob_size);
     std::memcpy(combined_blob.data() + gu_blob_size, d_blob, d_blob_size);
+    const float packed_scales[2] = {gu_scale, d_scale_val};
+    std::memcpy(combined_blob.data() + gu_blob_size + d_blob_size, packed_scales, sizeof packed_scales);
 
     rc = api->fill_slot(dev, 0, combined_blob.data(), combined_blob.size(), err, sizeof(err));
     if (rc != 0) {
@@ -421,8 +305,30 @@ int main(int argc, char** argv) {
         std::printf("CPU and helper agree within tolerance\n");
     }
 
+    constexpr int kRep = 8;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kRep; ++i) {
+        rc = api->begin(dev, &launch, err, sizeof(err));
+        if (rc != 0) {
+            std::fprintf(stderr, "Repeat begin failed: %s\n", err);
+            api->close(dev);
+            dlclose(handle);
+            return 2;
+        }
+        rc = api->finish(dev, &helper_out, err, sizeof(err));
+        if (rc != 0) {
+            std::fprintf(stderr, "Repeat finish failed: %s\n", err);
+            api->close(dev);
+            dlclose(handle);
+            return 2;
+        }
+    }
+    const double rep_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    std::printf("helper repeats: %.3f ms/launch over %d (1 expert, 1 token)\n", rep_ms / kRep, kRep);
+
     api->close(dev);
     dlclose(handle);
 
-    return 0;
+    return max_rel_err > 1e-3f ? 1 : 0;
 }
