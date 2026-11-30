@@ -1947,6 +1947,110 @@ struct PcieAuto {
     }
 };
 
+static int32_t inkling2_argmax(const float* row, int64_t vocab) {
+    int32_t best = 0;
+    float best_v = -1e30f;
+    for (int64_t i = 0; i < vocab; ++i) {
+        if (!std::isfinite(row[i])) continue;
+        if (row[i] > best_v) {
+            best_v = row[i];
+            best = (int32_t) i;
+        }
+    }
+    return best;
+}
+
+static void inkling2_serve(const Options& o, strata::core::InklingSession& session) {
+    // serve/server.py's line protocol: READY at startup, then one GEN line per request, T <id> per token and
+    // DONE at the end. Sampling keys are accepted and ignored: this first service slice decodes greedily.
+    std::printf("INFO engine=inkling2\nINFO context=%lld\nREADY %lld\n", (long long) o.max_context,
+                (long long) o.max_context);
+    std::fflush(stdout);
+    const int64_t vocab = session.geometry().vocab_unpadded;
+    constexpr int kInklingBatch = 8;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.rfind("GEN ", 0) != 0) {
+            if (!line.empty() && line != "STOP") std::printf("ERR unknown command\n");
+            continue;
+        }
+        std::vector<std::string> f;
+        std::string cur;
+        std::istringstream in(line);
+        while (in >> cur) f.push_back(cur);
+        if (f.size() < 3) {
+            std::printf("ERR malformed GEN\n");
+            std::fflush(stdout);
+            continue;
+        }
+        int max_new = 0;
+        try {
+            max_new = std::stoi(f[1]);
+        } catch (...) {
+            std::printf("ERR bad max_new\n");
+            std::fflush(stdout);
+            continue;
+        }
+        std::vector<int32_t> ids;
+        for (size_t i = 2; i < f.size(); ++i) {
+            if (f[i].find('=') != std::string::npos) continue;   // sampling key=value
+            size_t from = 0;
+            while (from < f[i].size()) {
+                size_t comma = f[i].find(',', from);
+                std::string part = f[i].substr(from, comma == std::string::npos ? std::string::npos
+                                                                               : comma - from);
+                if (!part.empty()) {
+                    long long id = 0;
+                    try {
+                        id = std::stoll(part);
+                    } catch (...) {
+                        continue;
+                    }
+                    if (id >= 0 && id < vocab) ids.push_back((int32_t) id);
+                }
+                if (comma == std::string::npos) break;
+                from = comma + 1;
+            }
+        }
+        std::string err;
+        if (!session.reset(err)) {
+            std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        if (ids.empty()) ids.push_back(1);
+        std::vector<float> logits;
+        int64_t pos = 0;
+        bool ok = true;
+        for (size_t off = 0; off < ids.size(); off += kInklingBatch) {
+            const int n = (int) std::min<size_t>(kInklingBatch, ids.size() - off);
+            if (!session.forward_tokens(ids.data() + off, n, pos, logits, err)) {
+                ok = false;
+                break;
+            }
+            pos += n;
+        }
+        int32_t next = ok && !logits.empty() ? inkling2_argmax(logits.data() + logits.size() - vocab, vocab) : 0;
+        int emitted = 0;
+        while (ok && emitted < max_new) {
+            std::printf("T %d\n", next);
+            std::fflush(stdout);
+            ++emitted;
+            if (emitted >= max_new) break;
+            if (!session.forward_tokens(&next, 1, pos, logits, err)) {
+                ok = false;
+                break;
+            }
+            ++pos;
+            next = inkling2_argmax(logits.data(), vocab);
+        }
+        if (!ok) std::printf("ERR %s\n", err.c_str());
+        // serve/server.py's done_fields() reads positional fields: generated prompt_tokens prompt_ms decode_ms finish.
+        std::printf("DONE %d %zu 0 0 %s\n", emitted, ids.size(), ok ? "stop" : "error");
+        std::fflush(stdout);
+    }
+}
+
 int run_inkling2_cli(const Options& o) {
     int n_cuda = 0;
     if (cudaGetDeviceCount(&n_cuda) != cudaSuccess || n_cuda <= 0) {
@@ -1986,6 +2090,10 @@ int run_inkling2_cli(const Options& o) {
     if (!session.open(o.inkling2_gguf, o.max_context, /*swa_kv_cap=*/0, kv_q8, err, kInklingBatch, hcfg_ptr)) {
         std::fprintf(stderr, "strata generate --inkling2: %s\n", err.c_str());
         return 1;
+    }
+    if (o.serve) {
+        inkling2_serve(o, session);
+        return 0;
     }
 
     std::vector<int32_t> prompt_toks;

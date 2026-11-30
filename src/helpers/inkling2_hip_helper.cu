@@ -583,7 +583,9 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
     for (int32_t g = 0; g < L->n_groups; ++g) {
         // For each token in this group
         for (int32_t i = L->start[g]; i < L->start[g + 1]; ++i) {
-            const int32_t slot = L->slot[g] + (i - L->start[g]);
+            // One slot is one (layer, expert) pair; every token routed to that expert shares it. The output
+            // row is indexed by i below, so the nibble/scale data must NOT be offset by the entry index.
+            const int32_t slot = L->slot[g];
             if (slot < 0 || (size_t) slot >= d->slot_bytes.size()) {
                 cuda_err = cudaErrorInvalidValue;
                 goto cleanup;

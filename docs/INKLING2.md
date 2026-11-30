@@ -61,9 +61,20 @@ metadata and the required tensor inventory. `setup.py` does not yet offer this m
   --helper-worker ./build-hip-native/libstrata_helper_inkling2_hip.so --helper-device 0
 ```
 
-`--tokens` takes pre-tokenized token IDs; there is no bundled Inkling tokenizer/chat frontend yet. Omit
-`--helper-worker` to run the expert path on the host CPU fallback. `--resident-cpu-experts` is accepted
-together with a foreign helper (BACKLOG #7 fix); helper-owned experts are excluded from CPU pinning.
+`--tokens` takes pre-tokenized token IDs; use the one-shot mode for smoke tests. For the HTTP service,
+`--serve` speaks the same line protocol as the Qwen engine, so `serve/server.py --engine strata` can host it:
+
+```sh
+# tokenizer/vocab are extracted from the GGUF with tools/strata_tokenizer.py (pre=inkling2)
+./.venv/bin/python serve/server.py --engine strata --config strata-inkling2.json --port 8082
+```
+
+That exposes `/v1/chat/completions` and `/v1/messages` on port 8082 with CUDA0 dense + V620 experts. The
+config needs `--inkling2 <gguf>`, `--max-context`, `--helper-worker` and `--helper-device` in `args`, plus
+`tokenizer` pointing at the extracted directory. Omit `--helper-worker` to run the expert path on the host
+CPU fallback. `--resident-cpu-experts` is accepted together with a foreign helper (BACKLOG #7 fix);
+helper-owned experts are excluded from CPU pinning. First service slice decodes greedily and ignores the
+sampling keys; it is not a quality-equivalent replacement for the Qwen service.
 
 ## Design and evidence
 
