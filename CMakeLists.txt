@@ -1952,3 +1952,35 @@ if(STRATA_BUILD_INKLING2_TESTS AND STRATA_ENABLE_HIP AND TARGET strata_helper_in
   target_include_directories(hip_oracle_logits_compare PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(hip_oracle_logits_compare PRIVATE strata_artifact strata_core dl)
 endif()
+
+# Vendored Niko1221 Inkling 2 (PR #6506) is its own CMake project under third_party/strata-inkling2.
+# It is not add_subdirectory'd here: this tree rejects STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP together,
+# and that engine's plugins use those same cache names. Off by default. See third_party/strata-inkling2/PATCHES.md.
+option(STRATA_VENDOR_INKLING2 "ExternalProject-build third_party/strata-inkling2 (own CUDA/HIP flags)" OFF)
+if(STRATA_VENDOR_INKLING2)
+  include(ExternalProject)
+  if(NOT DEFINED STRATA_VENDOR_INKLING2_CUDA)
+    set(STRATA_VENDOR_INKLING2_CUDA ON)
+  endif()
+  if(NOT DEFINED STRATA_VENDOR_INKLING2_HIP)
+    set(STRATA_VENDOR_INKLING2_HIP OFF)
+  endif()
+  if(NOT DEFINED STRATA_VENDOR_INKLING2_CUDA_ARCHS)
+    set(STRATA_VENDOR_INKLING2_CUDA_ARCHS "89")
+  endif()
+  if(NOT DEFINED STRATA_VENDOR_INKLING2_HIP_ARCHS)
+    set(STRATA_VENDOR_INKLING2_HIP_ARCHS "gfx1030")
+  endif()
+  ExternalProject_Add(strata_vendor_inkling2
+    SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-inkling2"
+    BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/vendor-inkling2"
+    CMAKE_ARGS
+      -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+      -DSTRATA_ENABLE_CUDA=${STRATA_VENDOR_INKLING2_CUDA}
+      -DSTRATA_ENABLE_HIP=${STRATA_VENDOR_INKLING2_HIP}
+      -DSTRATA_INK_CUDA_ARCHS=${STRATA_VENDOR_INKLING2_CUDA_ARCHS}
+      -DSTRATA_HIP_ARCHS=${STRATA_VENDOR_INKLING2_HIP_ARCHS}
+      -DSTRATA_BUILD_TESTS=ON
+    INSTALL_COMMAND ""
+    BUILD_ALWAYS OFF)
+endif()
