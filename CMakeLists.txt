@@ -259,6 +259,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_split_test tests/core/gguf_split_test.cpp)
   target_link_libraries(gguf_split_test PRIVATE strata_artifact)
   add_test(NAME gguf_split_test COMMAND gguf_split_test)
+  # S0 inkling2_loop GGUF reader, architecture guard, NVFP4/MXFP4/IQ1_S geometry, and synthetic fixture (< 5 MB)
+  add_executable(inkling2_gguf_test tests/core/inkling2_gguf_test.cpp)
+  target_link_libraries(inkling2_gguf_test PRIVATE strata_artifact)
+  add_test(NAME inkling2_gguf_test COMMAND inkling2_gguf_test)
+  # Inkling 2 Mini CPU reference: architecture guard, loop schedule, tensor shapes, top-8 routing
+  add_executable(inkling2_model_test tests/core/inkling2_model_test.cpp src/core/inkling2_model.cpp)
+  target_link_libraries(inkling2_model_test PRIVATE strata_artifact)
+  add_test(NAME inkling2_model_test COMMAND inkling2_model_test)
   # how --batch cuts a prompt read into pieces (a layer split with no slot decoding must still reach a BYIELD)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
@@ -389,6 +397,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/iq_kernels.cu
+                          src/kernels/cuda/inkling_ops.cu
+                          src/kernels/cuda/inkling_attn.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -496,7 +506,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp
     src/core/conversation_disk.cpp src/core/arch_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp
-    src/core/peer_experts.cpp)
+    src/core/peer_experts.cpp src/core/inkling_session.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target}
     ${CMAKE_DL_LIBS})   # Frankenstein: dlopen of a helper worker library (foreign_experts.cpp)
@@ -667,11 +677,45 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(prefill_gdn_parity PRIVATE strata_prefill CUDA::cudart)
     add_test(NAME prefill_gdn_parity COMMAND prefill_gdn_parity)
     set_tests_properties(prefill_gdn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # Inkling 2 Mini dense/loop/conv/router CUDA ops against CPU oracle (exit 77 without a CUDA device)
+    add_executable(inkling_ops_parity tests/cuda/inkling_ops_parity.cpp)
+    target_include_directories(inkling_ops_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(inkling_ops_parity PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME inkling_ops_parity COMMAND inkling_ops_parity)
+    set_tests_properties(inkling_ops_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+    # Inkling 2 Mini relative-position bias + per-query sink attention parity (exit 77 without a CUDA device)
+    add_executable(inkling_attn_parity tests/cuda/inkling_attn_parity.cpp)
+    target_include_directories(inkling_attn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(inkling_attn_parity PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME inkling_attn_parity COMMAND inkling_attn_parity)
+    set_tests_properties(inkling_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+    # Mock strata_helper_abi worker for S6 Inkling ForeignExperts + CLI tests
+    add_library(inkling2_mock_helper SHARED tests/cuda/inkling2_mock_helper.cpp)
+    target_include_directories(inkling2_mock_helper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(inkling2_mock_helper PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+                          POSITION_INDEPENDENT_CODE ON PREFIX "lib" OUTPUT_NAME "inkling2_mock_helper")
+
+    # Inkling 2 Mini end-to-end 48-visit CUDA0 decode session parity against FP64 CPU oracle (exit 77 without CUDA)
+    add_executable(inkling_session_parity tests/cuda/inkling_session_parity.cpp)
+    target_include_directories(inkling_session_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(inkling_session_parity PRIVATE strata_engine CUDA::cudart)
+    add_dependencies(inkling_session_parity inkling2_mock_helper)
+    target_compile_definitions(inkling_session_parity PRIVATE
+      STRATA_INKLING2_MOCK_HELPER_PATH="$<TARGET_FILE:inkling2_mock_helper>")
+    add_test(NAME inkling_session_parity COMMAND inkling_session_parity)
+    set_tests_properties(inkling_session_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 
   add_executable(strata src/program/generate.cpp)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  if(TARGET inkling_session_parity)
+    target_compile_definitions(inkling_session_parity PRIVATE STRATA_BINARY_PATH="$<TARGET_FILE:strata>")
+    add_dependencies(inkling_session_parity strata)
+  endif()
 
   if(STRATA_ENABLE_HIP)
     # Frankenstein: the HIP helper worker - the CUDA engine on another machine (or this one, built for CUDA) loads it
@@ -1799,6 +1843,25 @@ if(TARGET strata_engine)
     add_test(NAME helper_abi_test COMMAND helper_abi_test)
     set_tests_properties(helper_abi_test PROPERTIES TIMEOUT 120)
   endif()
+  if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(resident_foreign_helper_test tests/core/resident_foreign_helper_test.cpp)
+    target_link_libraries(resident_foreign_helper_test PRIVATE strata_engine)
+    target_compile_definitions(resident_foreign_helper_test PRIVATE
+      STRATA_HELPER_CPU_REFERENCE_PATH="$<TARGET_FILE:strata_helper_cpu_reference>")
+    if(TARGET strata)
+      target_compile_definitions(resident_foreign_helper_test PRIVATE
+        STRATA_BINARY_PATH="$<TARGET_FILE:strata>")
+      add_dependencies(resident_foreign_helper_test strata)
+    endif()
+    target_link_options(resident_foreign_helper_test PRIVATE
+      -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree -Wl,--wrap=cudaMemset -Wl,--wrap=cudaMemcpy
+      -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize
+      -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice
+      -Wl,--wrap=cudaMemGetInfo -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost)
+    add_dependencies(resident_foreign_helper_test strata_helper_cpu_reference)
+    add_test(NAME resident_foreign_helper_test COMMAND resident_foreign_helper_test)
+    set_tests_properties(resident_foreign_helper_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+  endif()
 endif()
 
 # Frankenstein: the helper workers against each other on real expert blobs (tests/helper/hip_worker_parity.cpp).
@@ -1829,4 +1892,60 @@ if(STRATA_HELPER_CUDA_WORKER AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AN
                         VISIBILITY_INLINES_HIDDEN ON POSITION_INDEPENDENT_CODE ON OUTPUT_NAME "strata_helper_cuda_worker")
   target_link_options(strata_helper_cuda_worker PRIVATE -Wl,--exclude-libs,ALL -Wl,-Bsymbolic)
   add_dependencies(hip_worker_parity strata_helper_cuda_worker)
+endif()
+
+# ---------------------------------------------------------------- Inkling 2 Mini: NVFP4 expert helper
+# Native CUDA0 + HIP0 path: CUDA computes routing/dense/attention/loop, the HIP helper computes the
+# NVFP4+SITU routed experts. Off by default; enable STRATA_BUILD_INKLING2_TESTS for the synthetic parity tests.
+option(STRATA_BUILD_INKLING2_TESTS "Build Inkling 2 Mini NVFP4 expert parity tests" OFF)
+
+if(STRATA_BUILD_INKLING2_TESTS)
+  add_library(strata_inkling2_cpu_ref STATIC src/kernels/inkling2_cpu_ref.cpp)
+  target_include_directories(strata_inkling2_cpu_ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+endif()
+
+if(STRATA_ENABLE_CUDA AND TARGET strata_kernels)
+  add_library(strata_inkling2_kernels STATIC
+    src/kernels/inkling2_nvfp4.cu
+    src/kernels/inkling2_expert.cu)
+  target_include_directories(strata_inkling2_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(strata_inkling2_kernels PRIVATE CUDA::cudart)
+  set_source_files_properties(src/kernels/inkling2_nvfp4.cu src/kernels/inkling2_expert.cu PROPERTIES LANGUAGE CUDA)
+endif()
+
+if(STRATA_ENABLE_HIP AND TARGET strata_kernels)
+  add_library(strata_helper_inkling2_hip SHARED src/helpers/inkling2_hip_helper.cu)
+  target_include_directories(strata_helper_inkling2_hip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(strata_helper_inkling2_hip PRIVATE strata_kernels strata_hip_runtime)
+  set_target_properties(strata_helper_inkling2_hip PROPERTIES CXX_VISIBILITY_PRESET hidden HIP_VISIBILITY_PRESET hidden
+                        VISIBILITY_INLINES_HIDDEN ON POSITION_INDEPENDENT_CODE ON OUTPUT_NAME "strata_helper_inkling2_hip")
+  target_link_options(strata_helper_inkling2_hip PRIVATE -Wl,--exclude-libs,ALL -Wl,-Bsymbolic)
+  if(STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+    set_source_files_properties(src/helpers/inkling2_hip_helper.cu PROPERTIES LANGUAGE HIP)
+  endif()
+endif()
+
+if(STRATA_BUILD_INKLING2_TESTS AND STRATA_ENABLE_CUDA AND TARGET strata_inkling2_kernels)
+  add_executable(inkling2_expert_parity tests/helper/inkling2_expert_parity.cpp)
+  target_include_directories(inkling2_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(inkling2_expert_parity PRIVATE strata_inkling2_kernels CUDA::cudart)
+  add_test(NAME inkling2_expert_parity COMMAND inkling2_expert_parity)
+  set_tests_properties(inkling2_expert_parity PROPERTIES TIMEOUT 300)
+endif()
+
+if(STRATA_BUILD_INKLING2_TESTS AND STRATA_ENABLE_HIP AND TARGET strata_helper_inkling2_hip AND TARGET strata_inkling2_cpu_ref)
+  add_executable(inkling2_hip_helper_parity tests/helper/inkling2_hip_helper_parity.cpp)
+  target_include_directories(inkling2_hip_helper_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(inkling2_hip_helper_parity PRIVATE strata_inkling2_cpu_ref strata_hip_runtime dl)
+  add_test(NAME inkling2_hip_helper_parity COMMAND inkling2_hip_helper_parity)
+  set_tests_properties(inkling2_hip_helper_parity PROPERTIES TIMEOUT 300)
+
+  # Real-weight diagnostics: CPU reference vs HIP helper per stage, and logits with/without helper.
+  add_executable(hip_oracle_helper_compare tools/hip_oracle_helper_compare.cpp)
+  target_include_directories(hip_oracle_helper_compare PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hip_oracle_helper_compare PRIVATE strata_inkling2_cpu_ref strata_hip_runtime dl)
+
+  add_executable(hip_oracle_logits_compare tools/hip_oracle_logits_compare.cpp)
+  target_include_directories(hip_oracle_logits_compare PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hip_oracle_logits_compare PRIVATE strata_artifact strata_core dl)
 endif()

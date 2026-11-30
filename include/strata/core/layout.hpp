@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -52,10 +53,76 @@ struct ModelGeometry {
     int64_t n_expert = 512;
     int64_t n_ff = 640;
 
+    // Inkling 2 Mini (`inkling2_loop`) parameterization; unused (false) for Qwen defaults.
+    bool is_inkling = false;
+    int64_t n_phys = 48;
+    int64_t loop_start = 0;
+    int64_t loop_end = 0;
+    int64_t loop_count = 1;
+    int64_t loop_gate_rank = 64;
+    int64_t attn_res_block_size = 6;
+    int64_t n_relative = 16;
+    int64_t n_relative_extent = 1024;
+    int64_t sliding_window = 1024;
+    int64_t shortconv_l_cache = 4;
+    int64_t expert_used_count = 10;
+    int64_t vocab_padded = 201024;
+    int64_t vocab_unpadded = 200058;
+    float rms_eps = 1e-6f;
+    float qk_clip = 22.627417f;
+    float relative_clip = 8.0f;
+    float situ_beta = 4.0f;
+    float situ_linear_beta = 25.0f;
+    float expert_weights_scale = 8.0f;
+    int64_t log_scale_floor = 8192;
+    float log_scale_alpha = 0.1f;
+    float final_logit_softcap = 30.0f;
+    std::vector<uint8_t> sliding_pattern;
+
     int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
     int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
     int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
+
+    int64_t n_sconv_channels() const { return 2 * (n_head_kv * head_dim) + 2 * n_embd; }
+    int64_t n_visits() const {
+        if (!is_inkling || loop_end <= loop_start || loop_count <= 1) return n_layers;
+        return n_phys + (loop_count - 1) * (loop_end - loop_start);
+    }
+    int64_t layer_phys(int64_t cache_slot) const {
+        if (!is_inkling || cache_slot < n_phys) return cache_slot;
+        const int64_t core = loop_end - loop_start;
+        return core > 0 ? loop_start + (cache_slot - n_phys) % core : loop_start;
+    }
+    bool is_swa_phys(int64_t phys) const {
+        if (phys >= 0 && (size_t) phys < sliding_pattern.size()) return sliding_pattern[(size_t) phys] != 0;
+        return attn_res_block_size > 0 ? (phys % attn_res_block_size) != (attn_res_block_size - 1) : true;
+    }
+
+    static ModelGeometry inkling2_mini() {
+        ModelGeometry g;
+        g.is_inkling = true;
+        g.n_embd = 2304;
+        g.n_phys = 24;
+        g.n_layers = 48;
+        g.qsa_interval = 6;
+        g.n_head = 24;
+        g.n_head_kv = 8;
+        g.head_dim = 128;
+        g.n_expert = 128;
+        g.n_ff = 1152;
+        g.expert_used_count = 8;
+        g.loop_start = 6;
+        g.loop_end = 18;
+        g.loop_count = 3;
+        g.loop_gate_rank = 64;
+        g.attn_res_block_size = 6;
+        g.n_relative = 16;
+        g.n_relative_extent = 1024;
+        g.sliding_window = 1024;
+        g.shortconv_l_cache = 4;
+        return g;
+    }
 };
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval

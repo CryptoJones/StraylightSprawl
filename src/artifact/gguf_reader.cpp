@@ -54,7 +54,10 @@ int main(int argc, char** argv) {
                 if (!(nb <= end && end < nb + 32)) ++bad;
             }
             std::printf("  geometry bracket: %zu out of range, %zu types unknown\n", bad, unknown);
-            const std::string err = strata::check_architecture(g);
+            const strata::MetaValue* arch = g.get("general.architecture");
+            const strata::ArchKind kind = (arch && arch->s == "inkling2_loop") ? strata::ArchKind::Inkling2Loop
+                                                                               : strata::ArchKind::Qwen4Exp;
+            const std::string err = strata::check_architecture(g, kind);
             std::printf("  architecture guard: %s\n", err.empty() ? "PASS" : ("FAIL - " + err).c_str());
             if (bad) return 1;
         }

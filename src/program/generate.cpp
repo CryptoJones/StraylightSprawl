@@ -33,6 +33,7 @@
 #include "strata/core/pinned.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/foreign_experts.hpp"
+#include "strata/core/inkling_session.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
@@ -503,6 +504,7 @@ struct Options {
     int helper_device = 0;              ///< the worker's own device ordinal
     int expert_cache_helper = 0;        ///< slots on it (auto = as many as fit)
     bool expert_cache_helper_auto = false;
+    std::string inkling2_gguf;          ///< --inkling2 GGUF: standalone Inkling 2 Mini decode path
     /// --helper-shadow: the worker takes only what the CPU pool would compute - its experts are the ranked ones left
     /// after CUDA1..3 are filled and they do not steer the GPU plan's PCIe share.  The identity gate's mode: with the
     /// CPU reference worker a run must be byte-identical to the same run without the worker.
@@ -930,6 +932,7 @@ void usage() {
                  "  --expert-cache-device1 N|auto  fill CUDA1 with N experts or as many as fit\n"
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
+                 "  --inkling2 GGUF      run Inkling 2 Mini (inkling2_loop) CUDA0 decode (supports --helper-worker)\n"
                  "  --helper-worker PATH   Frankenstein: a helper worker library (strata_helper_abi.h) for\n"
                  "                       one more expert tier on its own device, e.g. a HIP build for an AMD card\n"
                  "  --helper-device N      the worker's device ordinal (default 0)\n"
@@ -1944,6 +1947,253 @@ struct PcieAuto {
     }
 };
 
+static bool inkling2_argmax(const float* row, int64_t vocab, int32_t& out_id, std::string& err) {
+    int32_t best = 0;
+    float best_v = -std::numeric_limits<float>::infinity();
+    for (int64_t i = 0; i < vocab; ++i) {
+        if (!std::isfinite(row[i])) {
+            err = "inkling2: non-finite logit at index " + std::to_string(i);
+            return false;
+        }
+        if (row[i] > best_v) {
+            best_v = row[i];
+            best = (int32_t) i;
+        }
+    }
+    out_id = best;
+    return true;
+}
+
+static void inkling2_serve(const Options& o, strata::core::InklingSession& session) {
+    // serve/server.py's line protocol: READY at startup, then one GEN line per request, T <id> per token and
+    // DONE at the end. Sampling keys are accepted and ignored: this first service slice decodes greedily.
+    std::printf("INFO engine=inkling2\nINFO context=%lld\nREADY %lld\n", (long long) o.max_context,
+                (long long) o.max_context);
+    std::fflush(stdout);
+    const int64_t vocab = session.geometry().vocab_unpadded;
+    constexpr int kInklingBatch = 8;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "QUIT") break;
+        if (line.rfind("GEN ", 0) != 0) {
+            if (!line.empty() && line != "STOP") {
+                std::printf("ERR unknown command\n");
+                std::fflush(stdout);
+            }
+            continue;
+        }
+        std::vector<std::string> f;
+        std::string cur;
+        std::istringstream in(line);
+        while (in >> cur) f.push_back(cur);
+        if (f.size() < 3) {
+            std::printf("ERR malformed GEN\n");
+            std::fflush(stdout);
+            continue;
+        }
+        int max_new = 0;
+        {
+            const auto parsed = std::from_chars(f[1].data(), f[1].data() + f[1].size(), max_new);
+            if (parsed.ec != std::errc{} || parsed.ptr != f[1].data() + f[1].size() || max_new < 0) {
+                std::printf("ERR bad max_new\n");
+                std::fflush(stdout);
+                continue;
+            }
+        }
+        std::vector<int32_t> ids;
+        bool bad_ids = false;
+        for (size_t i = 2; i < f.size() && !bad_ids; ++i) {
+            if (f[i].find('=') != std::string::npos) continue;   // sampling key=value
+            size_t from = 0;
+            while (from < f[i].size()) {
+                size_t comma = f[i].find(',', from);
+                std::string part = f[i].substr(from, comma == std::string::npos ? std::string::npos
+                                                                               : comma - from);
+                if (!part.empty()) {
+                    int64_t id = 0;
+                    const auto parsed = std::from_chars(part.data(), part.data() + part.size(), id);
+                    if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() || id < 0 ||
+                        id >= vocab) {
+                        bad_ids = true;
+                        break;
+                    }
+                    ids.push_back((int32_t) id);
+                }
+                if (comma == std::string::npos) break;
+                from = comma + 1;
+            }
+        }
+        if (bad_ids || ids.empty()) {
+            std::printf("ERR bad token ids\n");
+            std::fflush(stdout);
+            continue;
+        }
+        std::string err;
+        if (!session.reset(err)) {
+            std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        std::vector<float> logits;
+        int64_t pos = 0;
+        bool ok = true;
+        const auto t_prompt0 = Clock::now();
+        for (size_t off = 0; off < ids.size(); off += kInklingBatch) {
+            const int n = (int) std::min<size_t>(kInklingBatch, ids.size() - off);
+            if (!session.forward_tokens(ids.data() + off, n, pos, logits, err)) {
+                ok = false;
+                break;
+            }
+            pos += n;
+        }
+        const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_prompt0).count();
+        int32_t next = 0;
+        if (ok && max_new > 0) {
+            if (logits.size() < (size_t) vocab) {
+                ok = false;
+                err = "inkling2: missing prompt logits";
+            } else {
+                ok = inkling2_argmax(logits.data() + logits.size() - vocab, vocab, next, err);
+            }
+        }
+        int emitted = 0;
+        const auto t_dec0 = Clock::now();
+        while (ok && emitted < max_new) {
+            std::printf("T %d\n", next);
+            std::fflush(stdout);
+            ++emitted;
+            if (emitted >= max_new) break;
+            if (!session.forward_tokens(&next, 1, pos, logits, err)) {
+                ok = false;
+                break;
+            }
+            ++pos;
+            ok = inkling2_argmax(logits.data(), vocab, next, err);
+        }
+        const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
+        if (!ok) {
+            // serve/server.py treats ERR as terminal for the request (no DONE follows).
+            std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        // serve/server.py's done_fields() reads positional fields: generated prompt_tokens prompt_ms decode_ms finish.
+        std::printf("DONE %d %zu %.2f %.2f stop\n", emitted, ids.size(), prompt_ms, decode_ms);
+        std::fflush(stdout);
+    }
+}
+
+int run_inkling2_cli(const Options& o) {
+    int n_cuda = 0;
+    if (cudaGetDeviceCount(&n_cuda) != cudaSuccess || n_cuda <= 0) {
+        std::fprintf(stderr, "strata generate --inkling2: no CUDA device available\n");
+        return 1;
+    }
+    if (o.max_context <= 0 || o.max_new < 0) {
+        std::fprintf(stderr, "strata generate --inkling2: invalid --max-context or --max-new\n");
+        return 2;
+    }
+
+    std::string err;
+    strata::core::InklingHelperConfig hcfg;
+    const strata::core::InklingHelperConfig* hcfg_ptr = nullptr;
+    if (!o.helper_worker.empty()) {
+        hcfg.library = strata::core::HelperWorkerLibrary::load(o.helper_worker, err);
+        if (!hcfg.library) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        double free_gib = 0.0;
+        if (!strata::core::ForeignExperts::preflight(*hcfg.library, o.helper_device, free_gib, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        hcfg.device = o.helper_device;
+        hcfg.max_slots = o.expert_cache_helper_auto ? 0 : o.expert_cache_helper;
+        hcfg.label = hcfg.library->backend() + std::to_string(o.helper_device);
+        std::fprintf(stderr, "strata generate: helper worker %s (%s): device %d ready, %.2f GiB free\n",
+                     o.helper_worker.c_str(), hcfg.library->backend().c_str(), o.helper_device, free_gib);
+        hcfg_ptr = &hcfg;
+    }
+
+    strata::core::InklingSession session;
+    constexpr int kInklingBatch = 8;
+    const bool kv_q8 = o.kv == "int8";
+    if (!session.open(o.inkling2_gguf, o.max_context, /*swa_kv_cap=*/0, kv_q8, err, kInklingBatch, hcfg_ptr)) {
+        std::fprintf(stderr, "strata generate --inkling2: %s\n", err.c_str());
+        return 1;
+    }
+    if (o.serve) {
+        inkling2_serve(o, session);
+        return 0;
+    }
+
+    std::vector<int32_t> prompt_toks;
+    if (o.tokens.empty()) {
+        prompt_toks.push_back(1);
+    } else {
+        for (int64_t t : o.tokens) {
+            if (t < 0 || t >= session.geometry().vocab_unpadded) {
+                std::fprintf(stderr, "strata generate --inkling2: token %lld out of range [0, %lld)\n",
+                             (long long) t, (long long) session.geometry().vocab_unpadded);
+                return 2;
+            }
+            prompt_toks.push_back((int32_t) t);
+        }
+    }
+
+    std::vector<float> logits;
+    int64_t pos = 0;
+    for (size_t off = 0; off < prompt_toks.size(); off += kInklingBatch) {
+        const int n = (int) std::min<size_t>(kInklingBatch, prompt_toks.size() - off);
+        if (!session.forward_tokens(prompt_toks.data() + off, n, pos, logits, err)) {
+            std::fprintf(stderr, "strata generate --inkling2: %s\n", err.c_str());
+            return 1;
+        }
+        pos += n;
+    }
+
+    const int64_t vocab = session.geometry().vocab_unpadded;
+    auto check_and_argmax = [&](const float* row, int64_t step_pos) -> int32_t {
+        int32_t best_id = 0;
+        float best_val = -1e30f;
+        for (int64_t i = 0; i < vocab; ++i) {
+            if (!std::isfinite(row[i])) {
+                std::fprintf(stderr, "strata generate --inkling2: non-finite logit at pos=%lld idx=%lld\n",
+                             (long long) step_pos, (long long) i);
+                std::exit(1);
+            }
+            if (row[i] > best_val) {
+                best_val = row[i];
+                best_id = (int32_t) i;
+            }
+        }
+        return best_id;
+    };
+
+    const float* last_row = logits.data() + (logits.size() - (size_t) vocab);
+    int32_t next_tok = check_and_argmax(last_row, pos - 1);
+    std::vector<int32_t> generated;
+    generated.reserve((size_t) o.max_new);
+    for (int64_t g = 0; g < o.max_new; ++g) {
+        generated.push_back(next_tok);
+        if (g + 1 >= o.max_new) break;
+        if (!session.forward_tokens(&next_tok, 1, pos, logits, err)) {
+            std::fprintf(stderr, "strata generate --inkling2: %s\n", err.c_str());
+            return 1;
+        }
+        ++pos;
+        next_tok = check_and_argmax(logits.data(), pos - 1);
+    }
+
+    std::printf("inkling2: visits=%zu prompt_tokens=%zu generated=[", session.visits().size(), prompt_toks.size());
+    for (size_t i = 0; i < generated.size(); ++i) std::printf("%s%d", i ? "," : "", generated[i]);
+    std::printf("] helper_evals=%lld cpu_fallback_evals=%lld\n", (long long) session.moe_helper_evals(),
+                (long long) session.moe_cpu_fallback_evals());
+    return 0;
+}
+
 }  // namespace
 
 // #1425 #1549 #1629: --ple-io direct (the default) does unbuffered random reads of the n-gram table; on some drives
@@ -2187,6 +2437,7 @@ int main(int argc, char** argv) {
         else if (a == "--helper-worker") o.helper_worker = next("--helper-worker");
         else if (a == "--helper-shadow") o.helper_shadow = true;
         else if (a == "--helper-device") o.helper_device = std::atoi(next("--helper-device"));
+        else if (a == "--inkling2") o.inkling2_gguf = next("--inkling2");
         else if (a == "--expert-cache-helper") {
             const std::string v = next("--expert-cache-helper");
             o.expert_cache_helper_auto = v == "auto";
@@ -2584,17 +2835,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
         return 2;
     }
-    if (o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.empty())) {
+    if (o.resident_cpu_experts && o.inkling2_gguf.empty() && (!o.mmap_experts || o.expert_profile.empty())) {
         std::fprintf(stderr, "strata generate: --resident-cpu-experts requires --mmap-experts and a static --expert-profile\n");
         return 2;
     }
-    // Frankenstein: the foreign helper (a worker library's device) counts as a helper cache everywhere one is excluded
-    const bool foreign_helper = o.expert_cache_helper > 0 && !o.helper_worker.empty();
-    const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
-                               o.expert_cache_remote[2] > 0 || foreign_helper;
+    // Frankenstein: the foreign helper (a worker library's device) shares --batch-mtp's helper exclusion,
+    // while --resident-cpu-experts subtracts its static slot table from the RAM complement via stage_pairs.
+    const bool foreign_helper = !o.helper_worker.empty() && (o.expert_cache_helper > 0 || !o.inkling2_gguf.empty());
+    const bool cuda_remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
+                                    o.expert_cache_remote[2] > 0;
+    const bool remote_caches = cuda_remote_caches || foreign_helper;
     // A layer split keeps the resident RAM mode: every stage's GPU cache is left out of the RAM copy, and an adaptive
     // swap copies an evicted expert back from the card that owns its layer (resident_stage_swaps).
-    if (o.resident_cpu_experts && remote_caches) {
+    if (o.resident_cpu_experts && cuda_remote_caches) {
         std::fprintf(stderr, "strata generate: --resident-cpu-experts does not support remote expert caches\n");
         return 2;
     }
@@ -2706,7 +2959,7 @@ int main(int argc, char** argv) {
         have_tokens = true;
         o.stop_eos = true;
     }
-    if (!have_tokens) {
+    if (!have_tokens && o.inkling2_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --tokens is required (this build has no tokenizer; see the "
                              "header of src/program/generate.cpp)\n");
         usage();
@@ -2806,7 +3059,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
         return 2;
     }
-    if (!o.no_ple && o.ple_gguf.empty()) {
+    if (!o.no_ple && o.ple_gguf.empty() && o.inkling2_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
     }
@@ -2967,6 +3220,9 @@ int main(int argc, char** argv) {
     if (!o.native_head_gguf.empty() && !o.stream_token) {
         std::fprintf(stderr, "--native-head-gguf requires --stream-token\n");
         return 2;
+    }
+    if (!o.inkling2_gguf.empty()) {
+        return run_inkling2_cli(o);
     }
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
@@ -7216,6 +7472,12 @@ int main(int argc, char** argv) {
             for (int64_t l = st->lb; l < st->le; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     if (st->cache.slot_of(l, e) >= 0) stage_pairs.emplace_back((int32_t) l, (int32_t) e);
+        if (foreign) {
+            const auto& ft = foreign->table();
+            for (int64_t l = 0; l < ft.n_layers(); ++l)
+                for (int64_t e = 0; e < ft.n_expert(); ++e)
+                    if (ft.slot_of(l, e) >= 0) stage_pairs.emplace_back((int32_t) l, (int32_t) e);
+        }
         // The split's lend regions.  The serve scan lends the tail slots of EVERY part's cache - CUDA0's own
         // part first, then every stage (the `pf_parts` loop below) - and `lend_from` above is switched off in
         // pin_cache_complement the moment `additional_gpu_pairs` is non-empty, so until now none of those experts
@@ -7315,18 +7577,22 @@ int main(int argc, char** argv) {
                          (long long) o.prefill_chunk, (long long) (xcache.slots() - lend_from),
                          (long long) src.resident_lent_slots());
         if (resident_ok) {
-            // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
-            // page-locked (an asynchronous copy instead of the driver's staged, synchronous one)
-            if (o.adapt_async && !src.reserve_exchanges(2 * std::min<int64_t>(o.adapt_swaps, 96), err))
-                adapt_async_off(err.c_str());
-            // pageable buffers would make every copy of a round synchronous (the driver stages them): that is the
-            // blocking tier's cost, so the asynchronous tier is not worth running - said, and the blocking tier stays
-            if (o.adapt_async && !src.exchange_pinned())
-                adapt_async_off("the exchange buffers could not be page-locked");
-            if (o.adapt_every > 0 && o.adapt_swaps > 0 &&
-                !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {
-                std::fprintf(stderr, "strata generate: CPU expert residency: %s\n", err.c_str());
-                return 1;
+            if (src.resident_bytes() > 0) {
+                // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
+                // page-locked (an asynchronous copy instead of the driver's staged, synchronous one)
+                if (o.adapt_async && !src.reserve_exchanges(2 * std::min<int64_t>(o.adapt_swaps, 96), err))
+                    adapt_async_off(err.c_str());
+                // pageable buffers would make every copy of a round synchronous (the driver stages them): that is the
+                // blocking tier's cost, so the asynchronous tier is not worth running - said, and the blocking tier stays
+                if (o.adapt_async && !src.exchange_pinned())
+                    adapt_async_off("the exchange buffers could not be page-locked");
+                if (o.adapt_every > 0 && o.adapt_swaps > 0 &&
+                    !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {
+                    std::fprintf(stderr, "strata generate: CPU expert residency: %s\n", err.c_str());
+                    return 1;
+                }
+            } else if (o.adapt_async) {
+                adapt_async_off("no experts in the RAM copy");
             }
             std::fprintf(stderr, "strata generate: resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
                                  "cache; adaptive swaps %s\n",

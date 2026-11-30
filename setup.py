@@ -20,11 +20,7 @@ What the first run does (each step is skipped when it is already done):
   6. prepares the model for Strata and fetches the MTP draft layer (~5 GB, from the original Qwen checkpoint)
   7. writes run-<model>.bat / run-<model>.sh and starts the model
 
---family inkling2 installs Inkling 2 Mini from a separate llama.cpp build (llama-server, docs/INKLING2.md):
-   that engine has its own API/web UI and does not provide Strata's monitor, Responses API or MCP tools.
-
-Options: --family qwen|swift|coder|unsloth|inkling2, --model Q2_0|IQ2_XS|IQ3_XXS|IQ3_S|I2-Q4_K_XL, --context 32768,
---rope-scaling none|linear|yarn
+Options: --family qwen|swift, --model Q2_0|IQ2_XS|IQ3_XXS|IQ3_S, --context 32768, --rope-scaling none|linear|yarn
 (--rope-scale F; past the trained 262144 the setup adds yarn and the factor is the final context over 262144,
 at least 1 - an explicit --rope-scaling none is refused for such a context), --vision yes|no|gpu|cpu, --port
 8080, --yes (recommended
@@ -72,7 +68,6 @@ HF_REVISIONS = {
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "b22d729eae29b5796f76fb70f91aef549b9fc52c",   # 2026-09-24
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "5348543e0147355ac9cbcb031184a3546350988e",  # 2026-09-29
     "unsloth/Qwen3.8-Flash-Next-GGUF": "38bb39ee97821de2c9009abb7e93950eec396e66",                   # 2026-09-30
-    "unsloth/Inkling-2-Mini-GGUF": "8078d149286eec7193795413b9e0643da6d11fa1",                      # 2026-11-24
 }
 
 
@@ -170,26 +165,6 @@ def ms_meta(repo: str, path: str):
 HF = hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
 LLAMA_CPP_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
 LLAMA_CPP_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_CPP_COMMIT}.zip"
-# Inkling 2 Mini (Thinking Machines) is a looped 128-expert MoE - the Strata engine runs only qwen4exp
-# (include/strata/artifact/gguf_reader.hpp's architecture guard).  Setup serves it with upstream llama-server,
-# built from a NEWER llama.cpp: v1.1.0 introduced inkling2_loop, and this commit also has the NVFP4 loop-pass
-# scale fix (#32704), NVFP4 pass-through (#33062) and tau expansion (#33186).  The engine's ggml pin above is
-# left alone: its CUDA MMQ arithmetic has its own parity tests at 3cf0325.
-LLAMA_SERVER_COMMIT = "e18d1b21505423004e48b85403e3c699407e97c1"
-LLAMA_SERVER_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_SERVER_COMMIT}.zip"
-INKLING2_REPO = "unsloth/Inkling-2-Mini-GGUF"
-# inkling2_loop: 24 physical blocks (6-17 run three times), 8 of 128 experts per token, 1M trained context.
-INKLING2_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
-# Exact bytes and SHA-256 at the pinned revision, from the Hub's LFS pointers (checked after download).
-INKLING2_FILES = {
-    "Inkling-2-Mini-UD-IQ1_S.gguf": (7764293056, "17a7ff34acb0e1fe878309962458e0633172c7f93ffe3b1c4f5f6b317dc317db"),
-    "Inkling-2-Mini-UD-Q2_K_XL.gguf": (9138716608, "b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1"),
-    "Inkling-2-Mini-UD-Q3_K_XL.gguf": (13631779296, "e2d03e8c92ac21cff0e3309b95f40dfd27d1825184f0d2bc09db249797273639"),
-    "Inkling-2-Mini-UD-Q4_K_XL.gguf": (17629760736, "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"),
-    "Inkling-2-Mini-UD-Q8_K_XL.gguf": (22867452896, "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68"),
-    "mmproj-F16.gguf": (639348160, "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f"),
-    "dspark-Inkling-2-Mini-Q8_0.gguf": (503889952, "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0"),
-}
 
 # The ready-made engine: <PREBUILT_URL><asset>, a zip with strata(.exe), strata-vision(.exe) and BUILD.json, built
 # by tools/make_release.py.  Set this to the GitHub release download folder when publishing, e.g.
@@ -255,24 +230,7 @@ MODELS = {
                   "download_gb": 93.7, "ram_gb": 48, "arena_gb": 59.5, "families": ("unsloth",), "budget": True,
                   "shards": 3, "file": "Qwen3.8-Flash-Next-{q}-0000{i}-of-00003.gguf", "engine": (0, 1, 38),
                   "vision": True},
-    # Inkling 2 Mini: a DIFFERENT architecture (looped 128-expert MoE).  The Strata engine cannot load it;
-    # setup serves it with llama-server instead (docs/INKLING2.md).  The I2- prefix keeps these quant names
-    # distinct from Qwen's; a smaller quant fits a smaller card, but the looped layers cost compute per token.
-    "I2-IQ1_S": {"about": "Inkling 2 Mini's smallest (~8 GB) - fits a 12 GB card", "download_gb": 7.8,
-                 "ram_gb": 16, "arena_gb": 7.8, "families": ("inkling2",)},
-    "I2-Q2_K_XL": {"about": "Inkling 2 Mini, ~9 GB - a good fit for a 12-16 GB card", "download_gb": 9.1,
-                   "ram_gb": 16, "arena_gb": 9.1, "families": ("inkling2",)},
-    "I2-Q3_K_XL": {"about": "Inkling 2 Mini, ~14 GB - for a 16 GB card", "download_gb": 13.6,
-                   "ram_gb": 24, "arena_gb": 13.6, "families": ("inkling2",)},
-    "I2-Q4_K_XL": {"about": "Inkling 2 Mini's recommended quant, ~18 GB - for a 24 GB card (98% of top tokens "
-                            "agree with full precision, by Unsloth's test)", "download_gb": 17.6,
-                   "ram_gb": 32, "arena_gb": 17.6, "families": ("inkling2",)},
-    "I2-Q8_K_XL": {"about": "Inkling 2 Mini, ~23 GB - full precision, needs a 32 GB card", "download_gb": 22.9,
-                   "ram_gb": 48, "arena_gb": 22.9, "families": ("inkling2",)},
 }
-# The PC check and the RAM floor below are about the engine's Qwen models only: Inkling 2 Mini has its own sizing
-# in inkling_setup, and its smaller GGUFs must not make a Strata install look like it fits a 16 GB PC.
-STRATA_MODELS = {m: d for m, d in MODELS.items() if "inkling2" not in d.get("families", ())}
 # The experimental Unsloth file's four shards at the pinned revision: name -> (bytes, sha256), checked after the
 # download (setup trusts no other model file by name and size alone either: check_shards reads their directories).
 UNSLOTH_SHARDS = {
@@ -339,15 +297,6 @@ FAMILIES = {
                 "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf", "name": "qwen3.8-flash-next-unsloth",
                 "vision": False, "pack_args": ["--compat-bf16"],
                 "sha256": {**UNSLOTH_SHARDS, **UNSLOTH_IQ4_XS_SHARDS}},
-    # A different model AND a different engine: llama-server, not strata --serve.  `server` is the branch key;
-    # `shards` defaults to 1 (a single GGUF), mmproj/draft live in the same repo as the weights.
-    "inkling2": {"title": "Inkling 2 Mini", "by": "Thinking Machines Lab; GGUFs by Unsloth",
-                 "about": "a multimodal thinking MoE with looped layers - served by llama-server, not the Strata "
-                          "engine (docs/INKLING2.md)",
-                 "hf": hf(INKLING2_REPO), "file": "Inkling-2-Mini-UD-{q}.gguf", "tag": "i2-",
-                 "mmproj_hf": hf(INKLING2_REPO), "mmproj": "mmproj-F16.gguf", "name": "inkling-2-mini",
-                 "server": "llama-server", "sha256": INKLING2_FILES,
-                 "draft": "dspark-Inkling-2-Mini-Q8_0.gguf"},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # EXPERIMENTAL, off by default (setup asks): a control vector shipped with the repository, see its README
@@ -1763,17 +1712,13 @@ def check_shards(shards):
                  f"delete {s.name} and its .done mark and run setup again")
 
 
-def get_llama_cpp(commit=None):
-    """llama.cpp at `commit` (default: the engine's pinned one), as a zip: no git.  The separate Inkling 2
-    llama-server source has its own pin and its own folder, so the engine's ggml/MMQ pin is never replaced (which
-    would invalidate the local engine's compiled arithmetic contract)."""
-    commit = commit or LLAMA_CPP_COMMIT
-    server = commit != LLAMA_CPP_COMMIT
-    llama = ROOT / "third_party" / ("llama.cpp-server" if server else "llama.cpp")
+def get_llama_cpp():
+    """llama.cpp at the pinned commit (ggml for the build, gguf-py for the tools, mtmd for images), as a zip: no git."""
+    llama = ROOT / "third_party" / "llama.cpp"
     if (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir():
         return llama
-    z = ROOT / "third_party" / f"llama.cpp-{commit[:7]}.zip"
-    download(LLAMA_SERVER_ZIP if server else LLAMA_CPP_ZIP, z, "llama.cpp source")
+    z = ROOT / "third_party" / f"llama.cpp-{LLAMA_CPP_COMMIT[:7]}.zip"
+    download(LLAMA_CPP_ZIP, z, "llama.cpp source")
     tmp = ROOT / "third_party" / "_unpack"
     shutil.rmtree(tmp, ignore_errors=True)
     try:
@@ -2500,8 +2445,7 @@ def hip_card(eng: Path, gpu: dict, listed: list[dict]) -> dict:
 
 
 def hip_engine_present(folder: Path) -> bool:
-    """The published Windows asset always carries strata.exe; a locally unpacked one on any other platform keeps
-    setup's own EXE name (as the rest of setup and its tests expect)."""
+    """The published Windows asset carries strata.exe; a locally unpacked one keeps setup's own EXE name."""
     return any((folder / name).exists() for name in {EXE, "strata.exe"})
 
 
@@ -3501,81 +3445,6 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     return eng
 
 
-# ------------------------------------------------------------------------------------------------ Inkling 2 server
-def llama_server_exe() -> Path:
-    """The upstream llama-server binary, in its own folder (not engine/, whose BUILD.json drives Strata updates)."""
-    return ROOT / "engine-inkling" / ("llama-server.exe" if WIN else "llama-server")
-
-
-def build_llama_server(a) -> Path:
-    """Compile llama-server from the Inkling-capable llama.cpp pin.  CUDA when an NVIDIA card is present, HIP on a
-    Linux AMD card, otherwise CPU-only (it still runs, much more slowly).  Rebuilt when the pin changes."""
-    out = llama_server_exe()
-    stamp = out.parent / "BUILD.json"
-    meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
-    if out.exists() and meta.get("commit") == LLAMA_SERVER_COMMIT:
-        ok("llama-server already built for this PC")
-        return out
-    pip_install(["cmake", "ninja"], "cmake and ninja")
-    src = get_llama_cpp(LLAMA_SERVER_COMMIT)
-    ok(f"llama.cpp {LLAMA_SERVER_COMMIT[:7]} (inkling2_loop)")
-    defs, vcvars, backend, archs = [], None, "cpu", []
-    nvidia = [g for g in gpus() if gpu_problem(g) is None] if a.backend != "hip" else []
-    amd = [g for g in amd_gpus() if amd_problem(g) is None] if not nvidia and not WIN else []
-    if nvidia:
-        archs = sorted({int(g["arch"]) for g in nvidia})
-        nvcc, vcvars = install_build_tools({"archs": archs, "arch": archs[0]}, a.yes)
-        defs = ["-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(map(str, archs)),
-                f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc)]
-        host_cuda = True
-        backend = "cuda"
-        ok("building llama-server with CUDA for " + ", ".join(f"sm_{x}" for x in archs))
-    elif amd:
-        archs = sorted({g["arch"] for g in amd})
-        root, dirs = rocm_root(archs)
-        bitcode = next((p for p in (root / "lib" / "llvm" / "amdgcn" / "bitcode", root / "amdgcn" / "bitcode")
-                        if p.is_dir()), root / "amdgcn" / "bitcode")
-        os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr",
-                           "ROCM_PATH": str(root), "HIP_PATH": str(root),
-                           "LD_LIBRARY_PATH": os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")])})
-        os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "llvm" / "bin"),
-                                              os.environ.get("PATH", "")])
-        defs = ["-DGGML_HIP=ON", "-DAMDGPU_TARGETS=" + ";".join(archs),
-                "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *(str(Path(d).parent) for d in dirs[1:])]),
-                f"-DCMAKE_HIP_COMPILER={root / 'llvm' / 'bin' / 'clang++'}",
-                f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
-                f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={bitcode}"]
-        host_cuda = False
-        backend = "hip"
-        ok("building llama-server with HIP for " + ", ".join(archs))
-    else:
-        warn("no usable NVIDIA or AMD GPU: building a CPU-only llama-server - it runs, but much more slowly")
-        host_cuda = False
-    # Static: llama.cpp's default is shared libs in build/bin; a lone copied llama-server would not find them.
-    defs += ["-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
-             *host_compiler_defs(host_cuda)]
-    bdir = ROOT / "build-llama-server"
-    cmake_build(src, bdir, "llama-server", defs, vcvars, "build-llama-server.bat" if WIN else "")
-    exe = bdir / "bin" / out.name
-    if not exe.exists():
-        fail("llama-server was built but is not at " + str(exe), "check the CMake output above")
-    out.parent.mkdir(exist_ok=True)
-    shutil.copy2(exe, out)
-    stamp.write_text(json.dumps({"commit": LLAMA_SERVER_COMMIT, "backend": backend, "archs": archs}, indent=1))
-    ok(f"llama-server: {out}")
-    return out
-
-
-def llama_server_cmd(cfg: dict, port=None) -> list:
-    """The command that starts a llama-server config: the model's own flags are in the config; host/port/key are
-    applied here so they can be changed at start time without rewriting the config (as with a Strata config)."""
-    cmd = [cfg["exe"], *[str(x) for x in cfg.get("args") or []], "--host", cfg.get("host") or "127.0.0.1",
-           "--port", str(port or cfg.get("port") or 8080)]
-    if cfg.get("api_key"):
-        cmd += ["--api-key", cfg["api_key"]]
-    return cmd
-
-
 # ------------------------------------------------------------------------------------------------ the data folder
 # The model files - the GGUFs, the prepared packs and the MTP layer, 70-120 GB - live in a data folder NEXT TO the
 # Strata folder (`Strata-data`), not inside it: updating Strata by unzipping a new copy used to give a new, empty
@@ -4001,7 +3870,7 @@ def write_config(path: Path, cfg: dict):
 # #629: the run config's keys setup writes itself (and rewrites on every setup run); any other key is the user's - a
 # "sampling" or "mcp_servers" block, "allowed_hosts", "cors_origins", "open_browser" - and is kept when setup runs again
 SETUP_KEYS = frozenset({"exe", "args", "cwd", "tokenizer", "model_name", "log", "lib_dirs", "port", "backend", "env",
-                        "gpu", "gpus_asked", "layer_split", "host", "api_key", "draft_vocab", "vision", "server"})
+                        "gpu", "gpus_asked", "layer_split", "host", "api_key", "draft_vocab", "vision"})
 SETUP_ENV = frozenset({"STRATA_HIPBLASLT_TUNING", "STRATA_RESIDENT_PIN", "STRATA_NO_ARENA_THP"})   # the "env" entries setup writes
 SETUP_VISION = frozenset({"exe", "mmproj", "model", "gpu", "max_tokens", "threads"})
 
@@ -4370,16 +4239,12 @@ def update_install(have: list, a) -> int:
         update_installed_engine(a.prebuilt)
     for cfg_path in have:
         cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
-        if cfg.get("server") == "llama-server":        # its binary is built from a separate llama.cpp pin
-            ok(f"{cfg.get('model_name', cfg_path.stem)}: up to date (llama-server)")
-            continue
         if "--mtp" in cfg["args"][:-1]:
             refresh_draft_vocab(Path(cfg["args"][cfg["args"].index("--mtp") + 1]), cfg.get("draft_vocab", "cjk"))
         if cfg.get("backend") == "hip" and WIN:
             hip_runtime_beside_exe(Path(cfg["exe"]).parent)   # #468 #461
         ok(f"{cfg.get('model_name', cfg_path.stem)}: up to date")
-    strata = [p for p in have if json.loads(p.read_text(encoding="utf-8-sig")).get("server") != "llama-server"]
-    ver = engine_version(Path(json.loads(strata[0].read_text(encoding="utf-8-sig"))["exe"])) if strata else ()
+    ver = engine_version(Path(json.loads(have[0].read_text(encoding="utf-8-sig"))["exe"]))
     say()
     ok("Strata is updated" + (f" (engine {'.'.join(map(str, ver))})" if any(ver) else "") +
        ". Start the model with " + ("START-HERE.bat" if WIN else "./setup.sh") + " when you want it.")
@@ -4419,19 +4284,6 @@ def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_
     missing = [p for p in [cfg["exe"], *[a for a in cfg["args"] if a.endswith(".gguf")]] if not Path(p).exists()]
     if missing:
         fail(f"{cfg_path.name} refers to missing files: {missing[0]}", "run it again with --setup to repair")
-    if cfg.get("server") == "llama-server":
-        # A different engine: llama-server is an HTTP server itself with its own OpenAI API and chat page.  It has
-        # no --serve / stdin protocol, so none of the Strata engine, GPU-split or conversation-cache logic applies.
-        cmd = llama_server_cmd(cfg, port)
-        say()
-        say(f"  Starting {cfg.get('model_name', 'Inkling 2 Mini')} with llama-server.")
-        say(f"  Chat page and API: http://{cmd[cmd.index('--host') + 1]}:{cmd[cmd.index('--port') + 1]}/ "
-            "(OpenAI-compatible /v1; llama-server's own web UI)")
-        say("  This engine does NOT provide Strata's Monitor, Anthropic/Responses APIs or MCP tools "
-            "(docs/INKLING2.md). Closing this window stops the model.")
-        if not WIN and os.environ.get("STRATA_EXECV"):
-            os.execv(cmd[0], cmd)
-        return subprocess.call(cmd)
     keep = {k: v for k, v in (keep or {}).items() if v is not None}
     reserve = keep.pop("vram_reserve_mib", None)       # #493: an engine argument, kept in the config's args
     if reserve is not None:
@@ -4859,17 +4711,8 @@ def use_cuda12(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
 
 def write_run_script(model, cfg_path, port, open_browser=True):
     """run-<model>.bat / .sh: the server with this config; `open_browser` False (#609: --no-browser) leaves --open out."""
-    cfg = {}
-    if cfg_path.is_file():
-        try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            cfg = {}
-    if cfg.get("server") == "llama-server":              # llama-server serves HTTP itself, no serve/server.py proxy
-        serve = llama_server_cmd(cfg, port)
-    else:
-        serve = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
-                 "--port", str(port)] + (["--open"] if open_browser else [])
+    serve = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
+             "--port", str(port)] + (["--open"] if open_browser else [])
     if WIN:
         script = ROOT / f"run-{model.lower()}.bat"
         script.write_text("@echo off\r\ntitle Strata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
@@ -4946,99 +4789,6 @@ def sycl_setup(argv) -> int:
     return subprocess.call([sys.executable, str(script), *rest])
 
 
-def inkling_setup(a, port) -> int:
-    """Inkling 2 Mini is NOT a Qwen3.8-Flash-Next GGUF: its architecture is inkling2_loop, the Strata engine refuses
-    it, and it needs llama.cpp's loop/NVFP4 paths.  This is setup steps 2-7 for that one model, ending in a config
-    that `start()` launches as llama-server instead of strata --serve.  Nothing here touches the Strata engine."""
-    fam = FAMILIES["inkling2"]
-    step(2, "your choices")
-    names = [m for m in MODELS if "inkling2" in MODELS[m].get("families", ())]
-    if a.model and a.model not in names:
-        fail(f"Inkling 2 Mini has no {a.model} size", "choose one of: " + ", ".join(names))
-    say("  Inkling 2 Mini runs a different engine: upstream llama-server, built here from a newer llama.cpp.")
-    say("  Its chat page and API are llama-server's; Strata's Monitor, Responses API and MCP tools are not available.")
-    for i, m in enumerate(names, 1):
-        d = MODELS[m]
-        say(f"  {i}) {m:11s} {d['about']}; download {d['download_gb']:.1f} GB, about {d['ram_gb']:.0f} GB of memory")
-    rec = str(names.index("I2-Q4_K_XL") + 1)
-    model = a.model or names[int(ask("Which size?", [str(i) for i in range(1, len(names) + 1)], rec, a.yes)) - 1]
-    quant = model[3:]                                   # I2-Q4_K_XL -> Q4_K_XL (the GGUF's own name)
-    say()
-    say("  Context = how much text the model can see at once. Inkling 2 Mini was trained up to 1M tokens, but a")
-    say("  longer context costs VRAM for the KV cache; the looped layers also run three times per token.")
-    for i, c in enumerate(INKLING2_CONTEXTS, 1):
-        say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == 32768 else ""))
-    ctx = a.context or INKLING2_CONTEXTS[int(ask("Context?", [str(i) for i in range(1, len(INKLING2_CONTEXTS) + 1)],
-                                               str(INKLING2_CONTEXTS.index(32768) + 1), a.yes)) - 1]
-    if ctx not in INKLING2_CONTEXTS:
-        ok(f"context: {ctx} tokens (as requested; the model accepts any positive size)")
-    else:
-        ok(f"context: {ctx} tokens")
-    vision = {"yes": "gpu", "gpu": "gpu", "cpu": "gpu", "no": "none", "none": "none"}.get(a.vision or "")
-    if not a.vision and not a.yes:
-        vision = "gpu" if ask("Do you want images? (a 0.6 GB projector, images work in llama-server's chat page)",
-                              ["y", "n"], "y", a.yes) == "y" else "none"
-    elif not a.vision:
-        vision = "gpu"
-    ok("images: " + ("on" if vision != "none" else "off"))
-    draft = not a.no_draft
-    if not a.no_draft and not a.yes:
-        draft = ask("Use the DSpark draft (~0.5 GB, faster answers)?", ["y", "n"], "y", a.yes) == "y"
-    ok("DSpark draft: " + ("on" if draft else "off"))
-    models_dir = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / "inkling2"
-    gguf = models_dir / fam["file"].format(q=quant)
-    mmproj = models_dir / fam["mmproj"]
-    draft_file = models_dir / fam["draft"]
-    want = [gguf] + ([mmproj] if vision != "none" else []) + ([draft_file] if draft else [])
-    need = sum(INKLING2_FILES[p.name][0] for p in want) / 1e9
-    if free_gb(models_dir) < need:
-        fail(f"not enough free disk space in {models_dir}: need ~{need:.0f} GB", "use --models-dir on a bigger drive")
-    step(3, "Python packages")
-    # llama-server is compiled from source, so cmake/ninja are needed even when the ready-made Strata engine is used.
-    pip_install(["cmake", "ninja"], "cmake and ninja")
-    step(4, "the llama-server engine")
-    exe = build_llama_server(a)
-    step(5, "downloading Inkling 2 Mini " + quant)
-    models_dir.mkdir(parents=True, exist_ok=True)
-    for p in want:
-        if a.gguf_dir and p.is_file():
-            ok(f"{p.name} already downloaded")
-            continue
-        download(fam["hf"] + p.name, p, "model" if p == gguf else "extra file")
-        verify_sha256(p, *fam["sha256"][p.name])
-        ok(f"{p.name} verified (SHA-256)")
-    check_shards([gguf])
-    step(6, "writing the start script")
-    # Sampling recommended by Thinking Machines / Unsloth: temperature 1.0, top-p 1.0, no top-k or min-p.
-    args = ["-m", str(gguf), "-c", str(ctx), "-ngl", "99", "--jinja",
-            "--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0.0"]
-    if vision != "none":
-        args += ["--mmproj", str(mmproj)]
-    if draft:
-        args += ["--spec-type", "draft-dspark", "--spec-draft-model", str(draft_file), "--spec-draft-n-max", "2"]
-    cfg = {"server": "llama-server", "exe": str(exe), "args": args, "cwd": str(ROOT),
-           "model_name": f"inkling-2-mini-{quant.lower()}", "log": str(ROOT / f"strata-i2-{quant.lower()}.log"),
-           "port": port}
-    if a.host:
-        cfg["host"] = a.host
-    if a.api_key:
-        cfg["api_key"] = a.api_key
-    if a.browser is not None:
-        cfg["open_browser"] = a.browser
-    cfg_path = ROOT / f"strata-i2-{quant.lower()}.json"
-    write_setup_config(cfg_path, cfg)
-    script = write_run_script("i2-" + quant.lower(), cfg_path, port, cfg.get("open_browser") is not False)
-    ok(f"start script: {script.name}")
-    say()
-    say("All set.")
-    say(f"  Chat page:        http://127.0.0.1:{port}/ (llama-server's own web UI; omit --mmproj for text only)")
-    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1")
-    say("  Next time:        just run ./setup.sh (or " + script.name + ") - it starts right away")
-    if a.no_start:
-        return 0
-    return start(cfg_path, port)
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--family", choices=list(FAMILIES), help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5")
@@ -5060,8 +4810,6 @@ def main() -> int:
                     help="the most image tokens a picture becomes (default 1024 with the encoder on the GPU, 300 on "
                          "the CPU): more reads small text and charts better, and takes longer to encode; remembered "
                          "for this model")
-    ap.add_argument("--no-draft", action="store_true",
-                    help="inkling2: do not download/use the ~0.5 GB DSpark draft (speculative decoding)")
     ap.add_argument("--experimental-speed-projection", metavar="on|off|GGUF",
                     help="EXPERIMENTAL, off by default: the control vector in data/experimental-speed-projection "
                          "(or another GGUF) as a projection on layers 4-44; see docs/DETAILS.md")
@@ -5210,10 +4958,7 @@ def main() -> int:
     # choice, and asked once when the PC has cards that could share the model
     run_gpu = start_gpus(a.gpus) or a.gpu
     port = a.port or 8080                              # a new install's port (issue #32: --port for an existing one)
-    if a.family == "inkling2":                         # a different model AND a different engine: no Strata checks
-        return inkling_setup(a, port)
-    if have and a.calibrate and not (a.setup or a.model or a.family or a.check) and \
-            json.loads(have[0].read_text(encoding="utf-8-sig")).get("server") != "llama-server":
+    if have and a.calibrate and not (a.setup or a.model or a.family or a.check):
         if not a.build:
             update_installed_engine(a.prebuilt)
         pick_cfg = have[0]
@@ -5356,7 +5101,7 @@ def main() -> int:
              + ": Strata will run, but most experts stay on the CPU and it will be slow")
     ram = ram_gb()
     cpu, avx2, avx512 = cpu_info()
-    need = min(d["ram_gb"] for d in STRATA_MODELS.values())
+    need = min(d["ram_gb"] for d in MODELS.values())
     low_ok = low_ram_fits("IQ1_M", ram, low_ram_vram(gpu)) and a.low_ram != "off"   # the smallest model, mapped
     if ram < need - 4 and not a.check and not low_ok:
         # every model keeps ALL its experts in RAM (23+ GB); VRAM only holds a copy of the most-used ones, so a
@@ -5401,7 +5146,7 @@ def main() -> int:
     if a.check:
         say()
         any_fits = False
-        for m, d in STRATA_MODELS.items():
+        for m, d in MODELS.items():
             verdict = "fits" if ram >= d["ram_gb"] else "tight" if ram >= d["ram_gb"] - 8 else "does not fit"
             if d.get("budget"):
                 verdict = (("EXPERIMENTAL, " if d.get("experimental") else "") +
