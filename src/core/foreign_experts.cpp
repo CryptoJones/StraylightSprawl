@@ -149,7 +149,9 @@ void ForeignExperts::close() {
     n_embd_ = n_ff_ = max_tokens_ = k_ = cap_ = 0;
     gu_types_.clear();
     d_types_.clear();
-    owned_.clear(); group_of_.clear(); group_id_.clear(); slot_.clear(); start_.clear(); tok_.clear();
+    owned_.clear(); primary_owned_.clear(); primary_res_.clear();
+    primary_layers_ = primary_experts_ = primary_resident_ = primary_hits_ = 0;
+    group_of_.clear(); group_id_.clear(); slot_.clear(); start_.clear(); tok_.clear();
     original_row_.clear();
     launched_ = false;
     reduced_ = false;
@@ -239,6 +241,7 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
     }
     for (const auto& pair : selected) claimed[(size_t) pair.first * (size_t) experts + (size_t) pair.second] = 1;
     owned_.assign((size_t) CAP, 0);
+    primary_owned_.assign((size_t) CAP, 0);
     group_of_.assign((size_t) CAP, -1);
     group_id_.reserve((size_t) CAP); slot_.reserve((size_t) CAP); start_.reserve((size_t) CAP + 1);
     tok_.reserve((size_t) CAP); original_row_.reserve((size_t) CAP);
@@ -352,6 +355,7 @@ bool ForeignExperts::open_custom(
     }
 
     owned_.assign((size_t) cap_, 0);
+    primary_owned_.assign((size_t) cap_, 0);
     group_of_.assign((size_t) cap_, -1);
     group_id_.reserve((size_t) cap_);
     slot_.reserve((size_t) cap_);
@@ -364,6 +368,46 @@ bool ForeignExperts::open_custom(
 }
 
 double ForeignExperts::gib() const { return dev_ && lib_ ? lib_->api().gib(dev_) : 0.0; }
+
+void ForeignExperts::configure_primary(int64_t layers, int64_t experts) {
+    if (layers <= 0 || experts <= 0) {
+        clear_primary();
+        return;
+    }
+    primary_layers_ = layers;
+    primary_experts_ = experts;
+    primary_res_.assign((size_t) layers * (size_t) experts, -1);
+    primary_resident_ = 0;
+    primary_hits_ = 0;
+    if (cap_ > 0 && primary_owned_.size() < (size_t) cap_) primary_owned_.assign((size_t) cap_, 0);
+}
+
+void ForeignExperts::clear_primary() {
+    primary_res_.clear();
+    std::fill(primary_owned_.begin(), primary_owned_.end(), 0);
+    primary_layers_ = 0;
+    primary_experts_ = 0;
+    primary_resident_ = 0;
+    primary_hits_ = 0;
+}
+
+bool ForeignExperts::set_primary_slot(int64_t layer, int32_t expert, int32_t slot) {
+    if (layer < 0 || layer >= primary_layers_ || expert < 0 || expert >= primary_experts_) return false;
+    const size_t idx = (size_t) layer * (size_t) primary_experts_ + (size_t) expert;
+    const bool was = primary_res_[idx] >= 0;
+    const bool now = slot >= 0;
+    if (!was && now) ++primary_resident_;
+    else if (was && !now) --primary_resident_;
+    primary_res_[idx] = slot;
+    return true;
+}
+
+int32_t ForeignExperts::primary_slot(int64_t layer, int32_t expert) const {
+    if (layer < 0 || layer >= primary_layers_ || expert < 0 || expert >= primary_experts_ || primary_res_.empty()) {
+        return -1;
+    }
+    return primary_res_[(size_t) layer * (size_t) primary_experts_ + (size_t) expert];
+}
 
 bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                            const int32_t* kind, const int32_t* primary_res, std::string& err) {
@@ -378,15 +422,40 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
         err = label_ + " experts: invalid layer, routing width or window size";
         return false;
     }
+    if (primary_owned_.size() < (size_t) n) primary_owned_.resize((size_t) n, 0);
     std::fill(owned_.begin(), owned_.begin() + n, 0);
+    std::fill(primary_owned_.begin(), primary_owned_.begin() + n, 0);
     group_id_.clear(); slot_.clear(); start_.clear(); tok_.clear(); original_row_.clear();
-    if (!table_.layer_present(layer)) return true;
-    std::fill(group_of_.begin(), group_of_.begin() + n, -1);
+
     const int64_t n_expert = table_.n_expert();
+    const int32_t* eff_primary = primary_res;
+    if (!eff_primary && !primary_res_.empty() && primary_layers_ == table_.n_layers() &&
+        primary_experts_ == n_expert) {
+        eff_primary = primary_res_.data();
+    }
+
+    if (!table_.layer_present(layer)) {
+        if (eff_primary) {
+            for (int64_t i = 0; i < n; ++i) {
+                const int32_t e = ids[i];
+                if ((kind && kind[i] != -1) || e < 0 || e >= n_expert) continue;
+                if (eff_primary[(size_t) layer * (size_t) n_expert + (size_t) e] >= 0) {
+                    primary_owned_[(size_t) i] = 1;
+                    ++primary_hits_;
+                }
+            }
+        }
+        return true;
+    }
+    std::fill(group_of_.begin(), group_of_.begin() + n, -1);
     for (int64_t i = 0; i < n; ++i) {
         const int32_t e = ids[i];
-        if ((kind && kind[i] != -1) || e < 0 || e >= n_expert ||
-            (primary_res && primary_res[(size_t) layer * (size_t) n_expert + (size_t) e] >= 0)) continue;
+        if ((kind && kind[i] != -1) || e < 0 || e >= n_expert) continue;
+        if (eff_primary && eff_primary[(size_t) layer * (size_t) n_expert + (size_t) e] >= 0) {
+            primary_owned_[(size_t) i] = 1;
+            ++primary_hits_;
+            continue;
+        }
         const int32_t slot = table_.slot_of(layer, e);
         if (slot < 0) continue;
         owned_[(size_t) i] = 1;
