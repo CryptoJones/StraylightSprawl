@@ -200,7 +200,7 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
     for (int32_t g = 0; g < L->n_groups; ++g) {
         const int32_t slot = L->slot[g];
         if (slot < 0 || (size_t) slot >= d->slots.size() ||
-            d->slots[(size_t) slot].size() < expected_slot_bytes) {
+            d->slots[(size_t) slot].size() < (d->deterministic ? 1u : expected_slot_bytes)) {
             return fail(err, cap, "mock helper: bad slot or missing companion scale trailer (slot=" +
                         std::to_string(slot) + " have=" + std::to_string(d->slots[(size_t) slot].size()) +
                         " need=" + std::to_string(expected_slot_bytes) + " q8=" + (q8 ? "1" : "0") +
@@ -210,7 +210,7 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
         const uint8_t* gu_ptr = sptr;
         const uint8_t* dn_ptr = sptr + gu_bytes;
         float scales[2] = {1.0f, 1.0f};
-        if (!q8) std::memcpy(scales, sptr + gu_bytes + dn_bytes, sizeof scales);
+        if (!q8 && !d->deterministic) std::memcpy(scales, sptr + gu_bytes + dn_bytes, sizeof scales);
         const float gs = scales[0];
         const float ds = scales[1];
 

@@ -347,13 +347,379 @@ bool run_q8_parity(const strata_helper_api& api, const strata::GgufFile& gguf, c
     return pass && pass_batch;
 }
 
+constexpr float kLowbitRelTol = 1e-3f;
+
+bool check_lowbit_dequant() {
+    uint8_t iq1[50] = {};
+    iq1[0] = 0x00;
+    iq1[1] = 0x3C;   // fp16 1.0, qh = 0 -> delta +0.125, grid 0 is eight -1s
+    float y[256] = {};
+    if (cpu::dequant_lowbit_block_ref(kGgmlTypeIQ1_S, iq1, y) != 256) {
+        std::fprintf(stderr, "IQ1_S block dequant rejected\n");
+        return false;
+    }
+    for (int i = 0; i < 256; ++i) {
+        if (!near(y[i], -0.875f)) {
+            std::fprintf(stderr, "IQ1_S self-check at %d: got %.9g want -0.875\n", i, y[i]);
+            return false;
+        }
+    }
+
+    uint8_t q2[18] = {};
+    q2[0] = 0x00;
+    q2[1] = 0x3C;
+    q2[2] = 0xE4;   // codes 0,1,2,3 -> -1,0,+1,+2
+    float y2[64] = {};
+    if (cpu::dequant_lowbit_block_ref(kGgmlTypeQ2_0, q2, y2) != 64) return false;
+    const float q2_want[4] = {-1.f, 0.f, 1.f, 2.f};
+    for (int i = 0; i < 4; ++i) {
+        if (!near(y2[i], q2_want[i])) {
+            std::fprintf(stderr, "Q2_0 self-check at %d: got %.9g\n", i, y2[i]);
+            return false;
+        }
+    }
+
+    uint8_t mx[17] = {};
+    mx[0] = 127;    // e8m0 half = 0.5
+    mx[1] = 0x01;   // element 0 = 1, element 16 = 0
+    float y3[32] = {};
+    if (cpu::dequant_lowbit_block_ref(kGgmlTypeMXFP4, mx, y3) != 32) return false;
+    if (!near(y3[0], 0.5f) || !near(y3[16], 0.f)) {
+        std::fprintf(stderr, "MXFP4 self-check: y0=%.9g y16=%.9g\n", y3[0], y3[16]);
+        return false;
+    }
+
+    uint8_t iq4[18] = {};
+    iq4[0] = 0x00;
+    iq4[1] = 0x3C;
+    iq4[2] = 0x10;  // low nibble 0 -> -127, high nibble 1 -> -104
+    float y4[32] = {};
+    if (cpu::dequant_lowbit_block_ref(kGgmlTypeIQ4_NL, iq4, y4) != 32) return false;
+    if (!near(y4[0], -127.f) || !near(y4[16], -104.f)) {
+        std::fprintf(stderr, "IQ4_NL self-check: y0=%.9g y16=%.9g\n", y4[0], y4[16]);
+        return false;
+    }
+
+    std::printf("low-bit dequant self-check passed\n");
+    return true;
+}
+
+uint32_t lcg(uint32_t& s) {
+    s = s * 1664525u + 1013904223u;
+    return s;
+}
+
+void fill_typed_rows(uint8_t* dst, int type, int64_t n_rows, int64_t n_elems, uint32_t& rng) {
+    const int elems = lowbit_block_elems(type);
+    const int bytes = lowbit_block_bytes(type);
+    const int nblk = static_cast<int>(n_elems / elems);
+    const size_t row_bytes = static_cast<size_t>(nblk) * static_cast<size_t>(bytes);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        uint8_t* row = dst + static_cast<size_t>(r) * row_bytes;
+        for (int b = 0; b < nblk; ++b) {
+            uint8_t* blk = row + static_cast<size_t>(b) * static_cast<size_t>(bytes);
+            for (int i = 0; i < bytes; ++i)
+                blk[i] = static_cast<uint8_t>(lcg(rng) >> 24);
+            if (type == kGgmlTypeQ3_K) {
+                blk[108] = 0x00;
+                blk[109] = 0x3C;
+            } else if (type == kGgmlTypeMXFP4) {
+                blk[0] = 127;
+            } else if (type != kGgmlTypeNVFP4) {
+                blk[0] = 0x00;
+                blk[1] = 0x3C;
+            }
+        }
+    }
+}
+
+struct LowbitSample {
+    std::string name;
+    int gu_type = 0;
+    int d_type = 0;
+    std::vector<uint8_t> blob;
+    float gu_scale = 1.f;
+    float dn_scale = 1.f;
+    bool synthetic = false;
+};
+
+bool append_real_expert(const strata::GgufFile& gguf, std::vector<LowbitSample>& out,
+                        const char* label, int64_t block, int64_t expert) {
+    const std::string prefix = "blk." + std::to_string(block) + ".";
+    const strata::TensorInfo* gu = gguf.find(prefix + "ffn_gate_up_exps.weight");
+    const strata::TensorInfo* dn = gguf.find(prefix + "ffn_down_exps.weight");
+    const strata::TensorInfo* gs = gguf.find(prefix + "ffn_gate_up_exps.scale");
+    const strata::TensorInfo* ds = gguf.find(prefix + "ffn_down_exps.scale");
+    if (gu == nullptr || dn == nullptr) {
+        std::fprintf(stderr, "missing expert tensors on blk.%ld\n", static_cast<long>(block));
+        return false;
+    }
+    const int gu_type = static_cast<int>(gu->type);
+    const int d_type = static_cast<int>(dn->type);
+    const size_t gu_row = ggml_type_row_bytes(gu_type, kNEmbd);
+    const size_t dn_row = ggml_type_row_bytes(d_type, kNFFExp);
+    if (gu_row == 0 || dn_row == 0) {
+        std::fprintf(stderr, "blk.%ld expert types %s/%s do not divide the Mini rows\n",
+                     static_cast<long>(block), ggml_expert_type_name(gu_type), ggml_expert_type_name(d_type));
+        return false;
+    }
+    if (gu->shape.size() != 3 || dn->shape.size() != 3 ||
+        static_cast<int64_t>(gu->shape[0]) != kNEmbd || static_cast<int64_t>(gu->shape[1]) != 2 * kNFFExp ||
+        static_cast<int64_t>(dn->shape[0]) != kNFFExp || static_cast<int64_t>(dn->shape[1]) != kNEmbd ||
+        static_cast<int64_t>(gu->shape[2]) <= expert || static_cast<int64_t>(dn->shape[2]) <= expert) {
+        std::fprintf(stderr, "blk.%ld expert shape is not the Mini geometry\n", static_cast<long>(block));
+        return false;
+    }
+    const size_t gu_bytes = static_cast<size_t>(2 * kNFFExp) * gu_row;
+    const size_t dn_bytes = static_cast<size_t>(kNEmbd) * dn_row;
+    const bool has_scale = gs != nullptr && ds != nullptr;
+    LowbitSample s;
+    s.name = label;
+    s.gu_type = gu_type;
+    s.d_type = d_type;
+    s.gu_scale = has_scale ? scale_at(gguf, gs, expert) : 1.f;
+    s.dn_scale = has_scale ? scale_at(gguf, ds, expert) : 1.f;
+    s.blob.resize(gu_bytes + dn_bytes + (has_scale ? 2 * sizeof(float) : 0));
+    std::memcpy(s.blob.data(), gguf.tensor_data(*gu) + static_cast<size_t>(expert) * gu_bytes, gu_bytes);
+    std::memcpy(s.blob.data() + gu_bytes, gguf.tensor_data(*dn) + static_cast<size_t>(expert) * dn_bytes, dn_bytes);
+    if (has_scale) {
+        const float scales[2] = {s.gu_scale, s.dn_scale};
+        std::memcpy(s.blob.data() + gu_bytes + dn_bytes, scales, sizeof scales);
+    }
+    std::printf("real %s blk.%ld expert %ld %s/%s scales %.6g %.6g\n",
+                label, static_cast<long>(block), static_cast<long>(expert),
+                ggml_expert_type_name(gu_type), ggml_expert_type_name(d_type), s.gu_scale, s.dn_scale);
+    out.push_back(std::move(s));
+    return true;
+}
+
+void append_synth(std::vector<LowbitSample>& out, const char* label, int gu_type, int d_type,
+                  float gu_scale, float dn_scale, bool with_tail, uint32_t& rng) {
+    const size_t gu_row = ggml_type_row_bytes(gu_type, kNEmbd);
+    const size_t dn_row = ggml_type_row_bytes(d_type, kNFFExp);
+    const size_t gu_bytes = static_cast<size_t>(2 * kNFFExp) * gu_row;
+    const size_t dn_bytes = static_cast<size_t>(kNEmbd) * dn_row;
+    LowbitSample s;
+    s.name = label;
+    s.gu_type = gu_type;
+    s.d_type = d_type;
+    s.gu_scale = gu_scale;
+    s.dn_scale = dn_scale;
+    s.synthetic = true;
+    s.blob.resize(gu_bytes + dn_bytes + (with_tail ? 2 * sizeof(float) : 0));
+    fill_typed_rows(s.blob.data(), gu_type, 2 * kNFFExp, kNEmbd, rng);
+    fill_typed_rows(s.blob.data() + gu_bytes, d_type, kNEmbd, kNFFExp, rng);
+    if (with_tail) {
+        const float scales[2] = {gu_scale, dn_scale};
+        std::memcpy(s.blob.data() + gu_bytes + dn_bytes, scales, sizeof scales);
+    }
+    std::printf("synthetic %s %s/%s scales %.6g %.6g tail=%d (no routed expert of this gate type in the Q2 GGUF)\n",
+                label, ggml_expert_type_name(gu_type), ggml_expert_type_name(d_type),
+                gu_scale, dn_scale, with_tail ? 1 : 0);
+    out.push_back(std::move(s));
+}
+
+bool launch_samples(const strata_helper_api& api, strata_helper_device* dev,
+                    const std::vector<LowbitSample>& samples,
+                    const std::vector<int>& which, const std::vector<int>& toks,
+                    const float* x, int n_tok, float rel_tol, const char* banner,
+                    char* err, size_t err_cap) {
+    const int n = static_cast<int>(which.size());
+    if (n == 0) return false;
+    const int gu = samples[static_cast<size_t>(which[0])].gu_type;
+    const int dn = samples[static_cast<size_t>(which[0])].d_type;
+    for (int id : which) {
+        if (samples[static_cast<size_t>(id)].gu_type != gu || samples[static_cast<size_t>(id)].d_type != dn) {
+            std::fprintf(stderr, "%s mixes ggml types in one launch\n", banner);
+            return false;
+        }
+    }
+    std::vector<int32_t> slots(static_cast<size_t>(n));
+    std::vector<int32_t> starts(static_cast<size_t>(n) + 1);
+    std::vector<int32_t> tok(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        slots[static_cast<size_t>(i)] = which[static_cast<size_t>(i)];
+        starts[static_cast<size_t>(i)] = i;
+        tok[static_cast<size_t>(i)] = toks[static_cast<size_t>(i)];
+    }
+    starts[static_cast<size_t>(n)] = n;
+    strata_helper_launch launch = {};
+    launch.x = x;
+    launch.n_tok = n_tok;
+    launch.n_entries = n;
+    launch.n_groups = n;
+    launch.slot = slots.data();
+    launch.start = starts.data();
+    launch.tok = tok.data();
+    launch.gu_type = gu;
+    launch.d_type = dn;
+    if (api.begin(dev, &launch, err, err_cap) != 0) {
+        std::fprintf(stderr, "%s begin failed: %s\n", banner, err);
+        return false;
+    }
+    const float* rows = nullptr;
+    if (api.finish(dev, &rows, err, err_cap) != 0) {
+        std::fprintf(stderr, "%s finish failed: %s\n", banner, err);
+        return false;
+    }
+    std::vector<float> cpu_out(static_cast<size_t>(n) * static_cast<size_t>(kNEmbd));
+    for (int i = 0; i < n; ++i) {
+        const LowbitSample& s = samples[static_cast<size_t>(which[static_cast<size_t>(i)])];
+        const size_t gu_bytes = static_cast<size_t>(2 * kNFFExp) * ggml_type_row_bytes(s.gu_type, kNEmbd);
+        const int rc = cpu::compute_single_expert_typed_ref(
+            s.gu_type, s.d_type, s.blob.data(), s.blob.data() + gu_bytes, s.gu_scale, s.dn_scale,
+            x + static_cast<size_t>(toks[static_cast<size_t>(i)]) * static_cast<size_t>(kNEmbd),
+            kNEmbd, kNFFExp, kInkling2ActBeta, kInkling2ActLinearBeta,
+            cpu_out.data() + static_cast<size_t>(i) * static_cast<size_t>(kNEmbd));
+        if (rc != 0) {
+            std::fprintf(stderr, "%s CPU reference rejected the types\n", banner);
+            return false;
+        }
+    }
+    float max_rel = 0.f;
+    int n_fail = 0;
+    const bool pass = compare_arrays(rows, cpu_out.data(), cpu_out.size(), rel_tol, max_rel, n_fail);
+    std::printf("%s max_rel_err=%.6g failures=%d tolerance=%.1e %s\n",
+                banner, max_rel, n_fail, rel_tol, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+std::string q2_gguf_path() {
+    if (const char* env = std::getenv("INKLING2_Q2_GGUF")) {
+        if (env[0] != '\0') return env;
+    }
+    return "/home/akclark/source/repos/StraylightSprawl/Strata-data/models/inkling2/Inkling-2-Mini-UD-Q2_K_XL.gguf";
+}
+
+// One real expert per Q2 format pair, a grouped multi-token IQ1_S+Q2_0 launch, and synthetic
+// bonus types that do not appear as routed experts in this GGUF.
+bool run_lowbit_matrix(const strata_helper_api& api, char* err, size_t err_cap) {
+    const std::string path = q2_gguf_path();
+    std::unique_ptr<strata::GgufFile> gguf;
+    try {
+        gguf = std::make_unique<strata::GgufFile>(path);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Failed to open Q2 GGUF %s: %s\n", path.c_str(), e.what());
+        return false;
+    }
+    std::printf("\nQ2 low-bit experts: %s\n", path.c_str());
+
+    std::vector<LowbitSample> samples;
+    const struct { const char* name; int64_t block; int64_t expert; } real[] = {
+        {"IQ1_S+Q2_0", 0, 0},
+        {"IQ1_S+Q2_0", 0, 1},
+        {"IQ2_XXS+NVFP4", 5, 0},
+        {"IQ2_XS+NVFP4", 8, 0},
+        {"IQ2_S+NVFP4", 9, 0},
+        {"IQ2_XXS+Q2_0", 12, 0},
+        {"IQ2_S+MXFP4", 20, 0},
+        {"IQ2_S+Q2_0", 21, 0},
+    };
+    for (const auto& r : real) {
+        if (!append_real_expert(*gguf, samples, r.name, r.block, r.expert)) return false;
+    }
+    uint32_t rng = 0xC0FFEEU;
+    append_synth(samples, "IQ3_XXS+Q2_0", kGgmlTypeIQ3_XXS, kGgmlTypeQ2_0, 1.f, 1.f, true, rng);
+    append_synth(samples, "IQ3_S+Q2_0", kGgmlTypeIQ3_S, kGgmlTypeQ2_0, 1.f, 1.f, false, rng);
+    append_synth(samples, "Q3_K+Q2_0", kGgmlTypeQ3_K, kGgmlTypeQ2_0, 0.5f, 1.25f, true, rng);
+    append_synth(samples, "IQ4_NL+IQ4_NL", kGgmlTypeIQ4_NL, kGgmlTypeIQ4_NL, 0.5f, 1.25f, true, rng);
+
+    const int64_t n_slots = static_cast<int64_t>(samples.size());
+    std::vector<int64_t> slot_bytes(static_cast<size_t>(n_slots));
+    for (int64_t i = 0; i < n_slots; ++i)
+        slot_bytes[static_cast<size_t>(i)] = static_cast<int64_t>(samples[static_cast<size_t>(i)].blob.size());
+
+    strata_helper_open_params params = {};
+    params.n_slots = n_slots;
+    params.slot_bytes = slot_bytes.data();
+    params.max_entries = 4;
+    params.max_tokens = 2;
+    params.n_embd = kNEmbd;
+    params.n_ff = kNFFExp;
+    params.native = 1;
+    strata_helper_device* dev = nullptr;
+    if (api.open(0, &params, &dev, err, err_cap) != 0) {
+        std::fprintf(stderr, "low-bit open failed: %s\n", err);
+        return false;
+    }
+    for (int64_t i = 0; i < n_slots; ++i) {
+        if (api.fill_slot(dev, static_cast<int32_t>(i), samples[static_cast<size_t>(i)].blob.data(),
+                          slot_bytes[static_cast<size_t>(i)], err, err_cap) != 0) {
+            std::fprintf(stderr, "low-bit fill %ld failed: %s\n", static_cast<long>(i), err);
+            api.close(dev);
+            return false;
+        }
+    }
+
+    std::vector<float> x(static_cast<size_t>(2 * kNEmbd));
+    for (int64_t i = 0; i < kNEmbd; ++i) {
+        x[static_cast<size_t>(i)] = 0.05f * std::sin(0.017f * static_cast<float>(i));
+        x[static_cast<size_t>(kNEmbd + i)] = 0.03f * std::cos(0.013f * static_cast<float>(i + 1));
+    }
+
+    bool all = true;
+    for (int i = 0; i < n_slots; ++i) {
+        const std::string banner = samples[static_cast<size_t>(i)].name + " slot " + std::to_string(i);
+        if (!launch_samples(api, dev, samples, {i}, {0}, x.data(), 1, kLowbitRelTol, banner.c_str(), err, err_cap))
+            all = false;
+    }
+
+    // Grouped multi-token: two tokens of expert 0 and one token of expert 1, both IQ1_S+Q2_0.
+    // One group owns two entries, so this is not the one-group-per-slot helper above.
+    int32_t gslots[2] = {0, 1};
+    int32_t gstarts[3] = {0, 2, 3};
+    int32_t gtoks[3] = {0, 1, 0};
+    strata_helper_launch batch = {};
+    batch.x = x.data();
+    batch.n_tok = 2;
+    batch.n_entries = 3;
+    batch.n_groups = 2;
+    batch.slot = gslots;
+    batch.start = gstarts;
+    batch.tok = gtoks;
+    batch.gu_type = samples[0].gu_type;
+    batch.d_type = samples[0].d_type;
+    std::printf("\nGrouped IQ1_S+Q2_0 (slot0 x2 tokens, slot1 x1)\n");
+    bool grouped = false;
+    if (api.begin(dev, &batch, err, err_cap) != 0) {
+        std::fprintf(stderr, "grouped begin failed: %s\n", err);
+    } else {
+        const float* rows = nullptr;
+        if (api.finish(dev, &rows, err, err_cap) != 0) {
+            std::fprintf(stderr, "grouped finish failed: %s\n", err);
+        } else {
+            std::vector<float> cpu_out(static_cast<size_t>(3 * kNEmbd));
+            const int ids[3] = {0, 0, 1};
+            const int tix[3] = {0, 1, 0};
+            bool ref_ok = true;
+            for (int i = 0; i < 3; ++i) {
+                const LowbitSample& s = samples[static_cast<size_t>(ids[i])];
+                const size_t gu_bytes = static_cast<size_t>(2 * kNFFExp) * ggml_type_row_bytes(s.gu_type, kNEmbd);
+                if (cpu::compute_single_expert_typed_ref(
+                        s.gu_type, s.d_type, s.blob.data(), s.blob.data() + gu_bytes,
+                        s.gu_scale, s.dn_scale, x.data() + static_cast<size_t>(tix[i]) * static_cast<size_t>(kNEmbd),
+                        kNEmbd, kNFFExp, kInkling2ActBeta, kInkling2ActLinearBeta,
+                        cpu_out.data() + static_cast<size_t>(i) * static_cast<size_t>(kNEmbd)) != 0)
+                    ref_ok = false;
+            }
+            float max_rel = 0.f;
+            int n_fail = 0;
+            grouped = ref_ok && compare_arrays(rows, cpu_out.data(), cpu_out.size(), kLowbitRelTol, max_rel, n_fail);
+            std::printf("grouped IQ1_S+Q2_0 max_rel_err=%.6g failures=%d %s\n",
+                        max_rel, n_fail, grouped ? "PASS" : "FAIL");
+        }
+    }
+    api.close(dev);
+    return all && grouped;
+}
+
 } // anonymous namespace
 
 int main() {
     std::printf("Inkling 2 Mini HIP Helper Parity Test (real NVFP4 weights)\n");
     std::printf("==========================================================\n\n");
 
-    if (!check_ggml_dequant() || !check_q8_dequant()) return 1;
+    if (!check_ggml_dequant() || !check_q8_dequant() || !check_lowbit_dequant()) return 1;
 
     const std::string gguf_path = default_gguf_path();
     std::unique_ptr<strata::GgufFile> gguf;
@@ -634,6 +1000,7 @@ int main() {
 
     api->close(dev);
     const bool pass_q8 = run_q8_parity(*api, *gguf, err_buf, sizeof(err_buf));
+    const bool pass_low = run_lowbit_matrix(*api, err_buf, sizeof(err_buf));
     dlclose(handle);
-    return (pass && pass_batch && pass_q8) ? 0 : 1;
+    return (pass && pass_batch && pass_q8 && pass_low) ? 0 : 1;
 }

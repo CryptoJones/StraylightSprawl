@@ -7,6 +7,7 @@
 // cpu:: code for CUDA builds; this file exists so HIP-only builds can link the reference too.
 #include "strata/inkling2_expert.hpp"
 #include "strata/inkling2_nvfp4.hpp"
+#include "strata/inkling2_lowbit.hpp"
 #include "strata/artifact/dequant.hpp"
 
 #include <algorithm>
@@ -224,6 +225,72 @@ int compute_expert_output_ref(
         }
     }
 
+    return 0;
+}
+
+int dequant_lowbit_block_ref(int ggml_type, const uint8_t* block, float* dst) {
+    const int n = lowbit_block_elems(ggml_type);
+    if (n <= 0 || block == nullptr || dst == nullptr) return 0;
+    switch (ggml_type) {
+    case kGgmlTypeQ3_K:
+    case kGgmlTypeIQ2_XXS:
+    case kGgmlTypeIQ2_XS:
+    case kGgmlTypeIQ3_XXS:
+    case kGgmlTypeIQ1_S:
+    case kGgmlTypeIQ4_NL:
+    case kGgmlTypeIQ3_S:
+    case kGgmlTypeIQ2_S:
+    case kGgmlTypeMXFP4:
+    case kGgmlTypeQ2_0:
+        lb::lb_dot_type(ggml_type, block, nullptr, dst);
+        return n;
+    default:
+        return 0;
+    }
+}
+
+static float dot_typed_row(int type, const uint8_t* row, const float* x, int64_t n) {
+    if (type == kGgmlTypeNVFP4)
+        return dot_nvfp4_row(reinterpret_cast<const NVFP4Block*>(row), x, n);
+    if (type == kGgmlTypeQ8_0)
+        return dot_q8_0_row(row, x, n);
+    const int elems = lowbit_block_elems(type);
+    const int bytes = lowbit_block_bytes(type);
+    const int64_t n_blocks = n / elems;
+    double sum = 0.0;
+    for (int64_t b = 0; b < n_blocks; ++b)
+        sum += lb::lb_dot_type(type, row + b * bytes, x + b * elems, nullptr);
+    return static_cast<float>(sum);
+}
+
+int compute_single_expert_typed_ref(
+    int gu_type,
+    int d_type,
+    const uint8_t* gate_up,
+    const uint8_t* down,
+    float gate_up_scale,
+    float down_scale,
+    const float* x,
+    int64_t n_embd,
+    int64_t n_ff_exp,
+    float act_beta,
+    float act_linear_beta,
+    float* out)
+{
+    if (!lowbit_type_supported(gu_type) || !lowbit_type_supported(d_type)) return 1;
+    const size_t gu_stride = ggml_type_row_bytes(gu_type, n_embd);
+    const size_t dn_stride = ggml_type_row_bytes(d_type, n_ff_exp);
+    if (gu_stride == 0 || dn_stride == 0 || gate_up == nullptr || down == nullptr || x == nullptr || out == nullptr)
+        return 1;
+
+    std::vector<float> ff(static_cast<size_t>(n_ff_exp));
+    for (int64_t i = 0; i < n_ff_exp; ++i) {
+        const float g = dot_typed_row(gu_type, gate_up + static_cast<size_t>(i) * gu_stride, x, n_embd) * gate_up_scale;
+        const float u = dot_typed_row(gu_type, gate_up + static_cast<size_t>(n_ff_exp + i) * gu_stride, x, n_embd) * gate_up_scale;
+        ff[static_cast<size_t>(i)] = situ_ref(g, u, act_beta, act_linear_beta);
+    }
+    for (int64_t j = 0; j < n_embd; ++j)
+        out[j] = dot_typed_row(d_type, down + static_cast<size_t>(j) * dn_stride, ff.data(), n_ff_exp) * down_scale;
     return 0;
 }
 

@@ -40,10 +40,100 @@ constexpr float kInkling2ActBeta = 4.0f;        // gate softcap
 constexpr float kInkling2ActLinearBeta = 25.0f; // up/linear softcap
 
 // ggml types the HIP helper dispatches on. Q8_0 has no companion scale tensor.
+// Type ids match llama.cpp ggml.h at e18d1b215. Type 0 on the helper ABI is the
+// untagged NVFP4 path and is not a ggml type id (F32 is 0 in ggml).
 constexpr int kGgmlTypeQ8_0 = 8;
+constexpr int kGgmlTypeQ3_K = 11;
+constexpr int kGgmlTypeIQ2_XXS = 16;
+constexpr int kGgmlTypeIQ2_XS = 17;
+constexpr int kGgmlTypeIQ3_XXS = 18;
+constexpr int kGgmlTypeIQ1_S = 19;
+constexpr int kGgmlTypeIQ4_NL = 20;
+constexpr int kGgmlTypeIQ3_S = 21;
+constexpr int kGgmlTypeIQ2_S = 22;
+constexpr int kGgmlTypeMXFP4 = 39;
 constexpr int kGgmlTypeNVFP4 = 40;
+constexpr int kGgmlTypeQ2_0 = 42;
 constexpr int kQ8_0BlockElems = 32;
 constexpr int kQ8_0BlockBytes = 34;   // fp16 d + int8 qs[32]
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_INK_HD __host__ __device__
+#else
+#define STRATA_INK_HD
+#endif
+
+// Elements and packed bytes of one block. 0 means the helper does not dequant this type.
+// 256-wide blocks do not divide n_ff=1152, so those types can be gate/up only.
+STRATA_INK_HD constexpr int lowbit_block_elems(int type) {
+    switch (type) {
+    case kGgmlTypeQ3_K:
+    case kGgmlTypeIQ2_XXS:
+    case kGgmlTypeIQ2_XS:
+    case kGgmlTypeIQ3_XXS:
+    case kGgmlTypeIQ1_S:
+    case kGgmlTypeIQ3_S:
+    case kGgmlTypeIQ2_S:
+        return 256;
+    case kGgmlTypeIQ4_NL:
+    case kGgmlTypeMXFP4:
+    case kGgmlTypeQ8_0:
+        return 32;
+    case kGgmlTypeQ2_0:
+    case kGgmlTypeNVFP4:
+        return 64;
+    default:
+        return 0;
+    }
+}
+
+STRATA_INK_HD constexpr int lowbit_block_bytes(int type) {
+    switch (type) {
+    case kGgmlTypeIQ2_XXS: return 66;
+    case kGgmlTypeIQ2_XS:  return 74;
+    case kGgmlTypeIQ3_XXS: return 98;
+    case kGgmlTypeIQ1_S:   return 50;
+    case kGgmlTypeIQ4_NL:  return 18;
+    case kGgmlTypeIQ3_S:   return 110;
+    case kGgmlTypeIQ2_S:   return 82;
+    case kGgmlTypeQ3_K:    return 110;
+    case kGgmlTypeMXFP4:   return 17;
+    case kGgmlTypeQ2_0:    return 18;
+    case kGgmlTypeNVFP4:   return 36;
+    case kGgmlTypeQ8_0:    return 34;
+    default:               return 0;
+    }
+}
+
+STRATA_INK_HD constexpr bool lowbit_type_supported(int type) {
+    return lowbit_block_elems(type) > 0 && lowbit_block_bytes(type) > 0;
+}
+
+inline const char* ggml_expert_type_name(int type) {
+    switch (type) {
+    case kGgmlTypeQ8_0:    return "Q8_0";
+    case kGgmlTypeQ3_K:    return "Q3_K";
+    case kGgmlTypeIQ2_XXS: return "IQ2_XXS";
+    case kGgmlTypeIQ2_XS:  return "IQ2_XS";
+    case kGgmlTypeIQ3_XXS: return "IQ3_XXS";
+    case kGgmlTypeIQ1_S:   return "IQ1_S";
+    case kGgmlTypeIQ4_NL:  return "IQ4_NL";
+    case kGgmlTypeIQ3_S:   return "IQ3_S";
+    case kGgmlTypeIQ2_S:   return "IQ2_S";
+    case kGgmlTypeMXFP4:   return "MXFP4";
+    case kGgmlTypeNVFP4:   return "NVFP4";
+    case kGgmlTypeQ2_0:    return "Q2_0";
+    default:               return "unsupported";
+    }
+}
+
+// Row bytes, or 0 when the type is unknown or the block does not divide n.
+inline size_t ggml_type_row_bytes(int type, int64_t n) {
+    const int elems = lowbit_block_elems(type);
+    const int bytes = lowbit_block_bytes(type);
+    if (elems <= 0 || bytes <= 0 || n % elems != 0) return 0;
+    return static_cast<size_t>(n / elems) * static_cast<size_t>(bytes);
+}
 
 inline size_t q8_0_row_bytes(int64_t n) {
     return static_cast<size_t>(n / kQ8_0BlockElems) * static_cast<size_t>(kQ8_0BlockBytes);
@@ -184,6 +274,26 @@ int compute_single_expert_ref(
     float act_linear_beta,
     float* out);
 
+// One block of a low-bit type (not NVFP4 or Q8_0) into dst. Returns the element count, or 0.
+int dequant_lowbit_block_ref(int ggml_type, const uint8_t* block, float* dst);
+
+// Mixed-type expert. gate_up is (2*n_ff_exp) rows of n_embd, down is n_embd rows of n_ff_exp.
+// NVFP4 and Q8_0 rows use the same block dots as the specialized references.
+// Returns 0 on success, 1 when a type is unsupported or a block does not divide the row.
+int compute_single_expert_typed_ref(
+    int gu_type,
+    int d_type,
+    const uint8_t* gate_up,
+    const uint8_t* down,
+    float gate_up_scale,
+    float down_scale,
+    const float* x,
+    int64_t n_embd,
+    int64_t n_ff_exp,
+    float act_beta,
+    float act_linear_beta,
+    float* out);
+
 int compute_expert_routing_ref(
     const float* router_weights,
     const float* x,
@@ -220,3 +330,5 @@ int compute_routed_experts_ref(
 } // namespace cpu
 
 } // namespace strata::inkling2
+
+#undef STRATA_INK_HD

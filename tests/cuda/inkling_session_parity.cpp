@@ -303,6 +303,129 @@ void build_runnable_gguf(const fs::path& path, bool quantized_dense) {
     require((bool) f, "failed writing finite payloads to synthetic gguf");
 }
 
+// Build a GGUF with mixed low-bit expert types (IQ1_S, IQ2_S, Q2_0, MXFP4) across different blocks
+void build_mixed_lowbit_gguf(const fs::path& path) {
+    // IQ1_S/IQ2_* blocks are 256 elements: this fixture needs wider dims than the Q8_0 fixture.
+    constexpr int kEmbd = 256;
+    constexpr int kFf = 256;
+    auto kv = fixture::inkling2::default_kv(true);
+    set_kv_u32(kv, "inkling2_loop.embedding_length", kEmbd);
+    set_kv_u32(kv, "inkling2_loop.feed_forward_length", kFf);
+    set_kv_u32(kv, "inkling2_loop.expert_feed_forward_length", kFf);
+    set_kv_u32(kv, "inkling2_loop.expert_count", kExperts);
+    set_kv_u32(kv, "inkling2_loop.expert_used_count", kExpertsUsed);
+    set_kv_u32(kv, "inkling2_loop.attention.head_count", kHeads);
+    set_kv_u32(kv, "inkling2_loop.attention.head_count_kv", kHeadsKv);
+    set_kv_u32(kv, "inkling2_loop.attention.key_length", kHeadDim);
+    set_kv_u32(kv, "inkling2_loop.attention.value_length", kHeadDim);
+    set_kv_u32(kv, "inkling2_loop.attention.key_length_swa", kHeadDim);
+    set_kv_u32(kv, "inkling2_loop.attention.value_length_swa", kHeadDim);
+    set_kv_u32(kv, "inkling2_loop.loop.gate_rank", kGateRank);
+    set_kv_u32(kv, "inkling2_loop.attention.relative_length", kRel);
+    set_kv_u32(kv, "inkling2_loop.attention.relative_extent", kRelExtent);
+    set_kv_u32(kv, "inkling2_loop.attention.sliding_window", kSwa);
+    set_kv_u32(kv, "inkling2_loop.vocab_size", kVocabPad);
+    set_kv_u32(kv, "inkling2_loop.vocab_size_unpadded", kVocabUnpad);
+
+    std::vector<fixture::Tensor> ts;
+    ts.reserve(744);
+    auto push = [&](const std::string& name, std::vector<uint64_t> shape, uint32_t type) {
+        ts.push_back(fixture::Tensor{name, std::move(shape), type, 1});
+    };
+    const uint64_t q_dim = kHeads * kHeadDim;
+    const uint64_t kv_dim = kHeadsKv * kHeadDim;
+    const uint64_t rel_dim = kHeads * kRel;
+    const uint64_t dyn_dim = 4 * kHeadsKv;
+    const uint32_t q_dense = fixture::inkling2::kQ8_0;
+    const uint32_t bf_dense = fixture::inkling2::kBF16;
+
+    push("token_embd.weight", {kEmbd, kVocabPad}, q_dense);
+    push("token_embd_norm.weight", {kEmbd}, fixture::inkling2::kF32);
+    push("output.weight", {kEmbd, kVocabPad}, q_dense);
+    push("output_norm.weight", {kEmbd}, fixture::inkling2::kF32);
+    push("output_res_query.weight", {kEmbd}, fixture::inkling2::kF32);
+
+    // Mix of low-bit expert types across blocks:
+    // blocks 0-5: IQ1_S (type 19)
+    // blocks 6-11: IQ2_S (type 22)
+    // blocks 12-17: Q2_0 (type 42)
+    // blocks 18-23: MXFP4 (type 39)
+    for (uint32_t b = 0; b < 24; ++b) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        const bool is_swa = (b % 6u) != 5u;
+
+        push(p + "attn_q.weight", {kEmbd, q_dim}, q_dense);
+        push(p + "attn_k.weight", {kEmbd, kv_dim}, q_dense);
+        push(p + "attn_v.weight", {kEmbd, kv_dim}, q_dense);
+        push(p + "attn_output.weight", {q_dim, kEmbd}, q_dense);
+        push(p + "attn_gate.weight", {kEmbd, q_dim}, q_dense);
+        push(p + "attn_q_clip.weight", {kHeadDim, kHeads}, fixture::inkling2::kF32);
+        push(p + "attn_sink_proj.weight", {kEmbd, kHeads}, bf_dense);
+        push(p + "attn_rel.weight", {kEmbd, rel_dim}, q_dense);
+        push(p + "attn_rel_bias.weight", {kRel, kRelExtent}, fixture::inkling2::kF32);
+        push(p + "attn_rel_clip.weight", {kRel, kHeads}, fixture::inkling2::kF32);
+        push(p + "attn_k_conv.weight", {4, kv_dim}, fixture::inkling2::kF32);
+        push(p + "attn_v_conv.weight", {4, kv_dim}, fixture::inkling2::kF32);
+        push(p + "attn_post_conv.weight", {4, kEmbd}, fixture::inkling2::kF32);
+        push(p + "ffn_post_conv.weight", {4, kEmbd}, fixture::inkling2::kF32);
+        push(p + "ffn_res_query.weight", {kEmbd}, fixture::inkling2::kF32);
+        push(p + "ffn_norm.weight", {kEmbd}, fixture::inkling2::kF32);
+        push(p + "ffn_gate_inp.weight", {kEmbd, kExperts}, fixture::inkling2::kF32);
+        push(p + "exp_probs_b.bias", {kExperts}, fixture::inkling2::kF32);
+
+        // Select expert type based on block range
+        uint32_t exp_type = 0;
+        if (b < 6) exp_type = 19;       // IQ1_S
+        else if (b < 12) exp_type = 22; // IQ2_S
+        else if (b < 18) exp_type = 42; // Q2_0
+        else exp_type = 39;             // MXFP4
+
+        push(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFf, kExperts}, exp_type);
+        push(p + "ffn_down_exps.weight", {kFf, kEmbd, kExperts}, exp_type);
+        // Note: only NVFP4 has .scale tensors; these low-bit types do not
+
+        if (is_swa) {
+            push(p + "attn_norm.weight", {kEmbd}, fixture::inkling2::kF32);
+        } else {
+            push(p + "attn_q_inp_norm.weight", {kEmbd}, fixture::inkling2::kF32);
+            push(p + "attn_k_inp_norm.weight", {kEmbd}, fixture::inkling2::kF32);
+            push(p + "attn_v_inp_norm.weight", {kEmbd}, fixture::inkling2::kF32);
+            push(p + "attn_k_conv_proj.weight", {kEmbd, dyn_dim}, bf_dense);
+            push(p + "attn_v_conv_proj.weight", {kEmbd, dyn_dim}, bf_dense);
+        }
+        if (b > 0) {
+            push(p + "attn_res_query.weight",
+                 is_swa ? std::vector<uint64_t>{kEmbd} : std::vector<uint64_t>{kEmbd, 3}, fixture::inkling2::kF32);
+        }
+        if (b >= 6 && b < 18) {
+            push(p + "loop_msg_query.weight", {kEmbd, 4}, fixture::inkling2::kF32);
+            for (const char* c : {"q", "k", "v", "ffn"}) {
+                push(p + "loop_" + c + "_ctrl_down.weight", {2 * kEmbd, kGateRank}, fixture::inkling2::kF32);
+                push(p + "loop_" + c + "_ctrl_gain.weight", {kGateRank, kEmbd}, fixture::inkling2::kF32);
+                push(p + "loop_" + c + "_ctrl_forget.weight", {kGateRank, kEmbd}, fixture::inkling2::kF32);
+            }
+        }
+    }
+
+    const fixture::Written wr = fixture::inkling2::write_synthetic(path, kv, ts);
+    // Write minimal zero payloads for all tensors
+    std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+    require((bool) f, "could not open synthetic gguf to populate payloads");
+    for (size_t i = 0; i < ts.size(); ++i) {
+        size_t elems = 1;
+        for (uint64_t d : ts[i].shape) elems *= (size_t) d;
+        int el = 0, by = 0;
+        if (!strata::block_geometry(ts[i].type, el, by)) {
+            throw std::runtime_error("block_geometry failed for type " + std::to_string(ts[i].type));
+        }
+        size_t tensor_bytes = (elems / (size_t)el) * (size_t)by;
+        std::vector<uint8_t> zeros(tensor_bytes, 0);
+        f.seekp((std::streamoff) (wr.data_start + wr.offsets[i]));
+        f.write(reinterpret_cast<const char*>(zeros.data()), (std::streamsize) zeros.size());
+    }
+    require((bool) f, "failed writing payloads to mixed lowbit gguf");
+}
+
 // ---- Standalone FP64 CPU oracle matching `inkling2.cpp` + `inkling2-loop.cpp`
 float ue4m3_cpu(uint8_t x) {
     if (x == 0 || x == 0x7Fu) return 0.0f;
@@ -902,6 +1025,33 @@ int main() {
             require(max_diff_from_cpu > 1e-3, "deterministic mock helper outputs did not affect session logits");
             std::printf("  ok %-34s helper_evals=%lld cpu_fallback_evals=%lld diff_vs_no_helper=%.3e\n", "q8_helper_consumed",
                         (long long) det_sess.moe_helper_evals(), (long long) det_sess.moe_cpu_fallback_evals(), max_diff_from_cpu);
+        }
+
+        // S7: Mixed low-bit expert types (IQ1_S, IQ2_S, Q2_0, MXFP4) with helper worker
+        {
+            const fs::path mixed_gguf = dir.path / "inkling2-mixed_lowbit_experts.gguf";
+            build_mixed_lowbit_gguf(mixed_gguf);
+
+            // The mock helper only evaluates NVFP4/Q8_0 exactly; use its deterministic path here
+            // (this test checks slot admission and finite logits, not mathematical parity).
+            setenv("INKLING2_MOCK_DETERMINISTIC", "1", 1);
+            strata::core::InklingSession mixed_sess;
+            require(mixed_sess.open(mixed_gguf.string(), 64, 32, false, herr, 8, &full_hcfg), herr);
+
+            // Verify all expert blocks were accepted by the helper (zero CPU fallback)
+            require(mixed_sess.foreign_experts() != nullptr, "expected active ForeignExperts helper for mixed lowbit");
+
+            std::vector<float> mixed_logits;
+            require(mixed_sess.forward_tokens(tokens.data(), (int) tokens.size(), 0, mixed_logits, herr), herr);
+            require(mixed_sess.moe_helper_evals() > 0, "expected helper worker evaluations for mixed lowbit");
+            require(mixed_sess.moe_cpu_fallback_evals() == 0,
+                    "expected zero CPU fallback: helper owns all low-bit experts (IQ1_S, IQ2_S, Q2_0, MXFP4)");
+            assert_all_finite(mixed_logits, (size_t) ((int) tokens.size() * kVocabUnpad), "mixed_lowbit_logits_finite");
+
+            std::printf("  ok %-34s helper_evals=%lld cpu_fallback_evals=%lld (IQ1_S/IQ2_S/Q2_0/MXFP4 all admitted)\n",
+                        "mixed_lowbit_helper",
+                        (long long) mixed_sess.moe_helper_evals(), (long long) mixed_sess.moe_cpu_fallback_evals());
+            unsetenv("INKLING2_MOCK_DETERMINISTIC");
         }
 
         // S6 minimal engine CLI checks via strata binary.

@@ -25,6 +25,26 @@ constexpr uint32_t kTypeQ8_0 = 8;
 constexpr uint32_t kTypeBF16 = 30;
 constexpr uint32_t kTypeNVFP4 = 40;
 
+// Low-bit expert quantization types supported by HIP helper
+constexpr uint32_t kTypeIQ1_S = 19;
+constexpr uint32_t kTypeIQ2_XXS = 16;
+constexpr uint32_t kTypeIQ2_XS = 17;
+constexpr uint32_t kTypeIQ2_S = 22;
+constexpr uint32_t kTypeQ2_0 = 42;
+constexpr uint32_t kTypeMXFP4 = 39;
+constexpr uint32_t kTypeIQ3_XXS = 18;
+constexpr uint32_t kTypeIQ3_S = 21;
+constexpr uint32_t kTypeIQ4_NL = 20;
+constexpr uint32_t kTypeQ3_K = 11;
+
+bool is_helper_supported_type(uint32_t type) {
+    return type == kTypeNVFP4 || type == kTypeQ8_0 ||
+           type == kTypeIQ1_S || type == kTypeIQ2_XXS || type == kTypeIQ2_XS ||
+           type == kTypeIQ2_S || type == kTypeQ2_0 || type == kTypeMXFP4 ||
+           type == kTypeIQ3_XXS || type == kTypeIQ3_S || type == kTypeIQ4_NL ||
+           type == kTypeQ3_K;
+}
+
 float ue4m3_to_fp32(uint8_t x) {
     if (x == 0 || x == 0x7Fu) return 0.0f;
     const int exp = (x >> 3) & 0xF;
@@ -99,6 +119,32 @@ bool dequantize_row_host(const uint8_t* row_bytes, uint32_t type, int64_t cols, 
             return false;
         }
         for (int64_t c = 0; c < cols; c += 256) strata::dequantize_q6_K(row_bytes + (c / 256) * 210, out + c);
+        return true;
+    }
+    if (type == 23) {   // IQ4_XS: 256 elements / 136 bytes, used by UD-Q2_K_XL's token embedding
+        static constexpr int8_t kIQ4NL[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        };
+        if ((cols % 256) != 0) {
+            err = "inkling_session: IQ4_XS row length must be divisible by 256";
+            return false;
+        }
+        for (int64_t base = 0; base < cols; base += 256) {
+            const uint8_t* blk = row_bytes + (size_t) (base / 256) * 136u;
+            const float d = strata::fp16_to_fp32(strata::read_u16(blk));
+            const uint16_t scales_h = (uint16_t) blk[2] | ((uint16_t) blk[3] << 8);
+            const uint8_t* scales_l = blk + 4;
+            const uint8_t* qs = blk + 8;
+            for (int ib = 0; ib < 8; ++ib) {
+                const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) |
+                               (((scales_h >> (2 * ib)) & 3) << 4);
+                const float dl = d * (float) (ls - 32);
+                for (int j = 0; j < 16; ++j) {
+                    out[base + (size_t) ib * 32 + j] = dl * (float) kIQ4NL[qs[ib * 16 + j] & 0xF];
+                    out[base + (size_t) ib * 32 + 16 + j] = dl * (float) kIQ4NL[qs[ib * 16 + j] >> 4];
+                }
+            }
+        }
         return true;
     }
     err = "inkling_session: unsupported host ggml_type " + std::to_string(type);
@@ -724,9 +770,8 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
             const uint32_t gu_type = pb.ffn_gate_up_exps->type;
             const uint32_t dn_type = pb.ffn_down_exps->type;
 
-            // Only accept NVFP4 and Q8_0 types
-            if ((gu_type != kTypeNVFP4 && gu_type != kTypeQ8_0) ||
-                (dn_type != kTypeNVFP4 && dn_type != kTypeQ8_0)) {
+            // Accept all low-bit expert types supported by the HIP helper
+            if (!is_helper_supported_type(gu_type) || !is_helper_supported_type(dn_type)) {
                 continue;
             }
 
@@ -740,7 +785,7 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
             block_gu_bytes[(size_t) b] = (size_t) gu_bytes;
             block_dn_bytes[(size_t) b] = (size_t) dn_bytes;
 
-            // NVFP4 needs 2 extra floats for scales; Q8_0 has no companion scales
+            // Only NVFP4 needs companion scales; all other types (Q8_0, IQ1_S, IQ2_XXS, etc.) have no trailer
             const int64_t scales_bytes = (gu_type == kTypeNVFP4) ? (2 * sizeof(float)) : 0;
             block_slot_bytes[(size_t) b] = gu_bytes + dn_bytes + scales_bytes;
         }
@@ -780,7 +825,7 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
             }
         }
         if (slot_specs.empty()) {
-            err = "inkling_session: helper worker configured, but zero NVFP4/Q8_0 experts fit or exist";
+            err = "inkling_session: helper worker configured, but zero supported experts fit or exist";
             close();
             return false;
         }
@@ -802,7 +847,7 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
             std::memcpy(dst.data(), gu_ptr, gu_bytes);
             std::memcpy(dst.data() + gu_bytes, dn_ptr, dn_bytes);
 
-            // NVFP4 needs companion scales; Q8_0 does not
+            // Only NVFP4 has companion scales; all other supported types have no trailer
             if (gu_type == kTypeNVFP4) {
                 const float* gs_arr = pb.ffn_gate_up_exps_scale
                                           ? reinterpret_cast<const float*>(gguf_->tensor_data(*pb.ffn_gate_up_exps_scale))
