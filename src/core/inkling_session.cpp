@@ -225,6 +225,16 @@ bool check_shape3(const strata::TensorInfo& ti, int64_t e0, int64_t e1, int64_t 
     return false;
 }
 
+bool check_mmap_bounds(const strata::GgufFile& gguf, const strata::TensorInfo& ti, std::string& err) {
+    const uint64_t bytes = strata::tensor_payload_bytes(ti);
+    const uint64_t payload = gguf.file_size() - gguf.data_start();
+    if (bytes == 0 || ti.offset > payload || bytes > payload - ti.offset || gguf.tensor_data(ti) == nullptr) {
+        err = "inkling_session: tensor " + ti.name + " payload is empty or out of bounds";
+        return false;
+    }
+    return true;
+}
+
 float situ_scalar(float g, float u, float beta, float linear_beta) {
     const float sig = 1.0f / (1.0f + std::exp(-g));
     const float ga = beta * std::tanh(g / beta) * sig;
@@ -409,6 +419,9 @@ bool InklingSession::eval_moe_cpu(const PhysBlockWeights& pb, int n_tokens, cons
                                                    geom_.situ_linear_beta);
             }
 
+            float* row_out = skip_owned != nullptr
+                                 ? (h_helper_rows_.data() + (size_t) idx * (size_t) n_embd)
+                                 : y_t;
             for (int64_t o = 0; o < n_embd; ++o) {
                 if (!dequantize_row_host(dn_exp + (size_t) o * dn_row_bytes, dn_ti->type, n_ff,
                                          h_expert_w_.data(), err)) {
@@ -416,7 +429,9 @@ bool InklingSession::eval_moe_cpu(const PhysBlockWeights& pb, int n_tokens, cons
                 }
                 double dd = 0.0;
                 for (int64_t i = 0; i < n_ff; ++i) dd += (double) h_hidden[(size_t) i] * (double) h_expert_w_[i];
-                y_t[o] += w * ((float) dd * ds);
+                const float val = (float) dd * ds;
+                if (skip_owned != nullptr) row_out[o] = val;
+                else row_out[o] += w * val;
             }
             ++cpu_expert_evals_;
         }
@@ -448,11 +463,10 @@ bool InklingSession::eval_moe(const PhysBlockWeights& pb, int32_t phys_block, in
             float* y_t = h_moe_out_.data() + (size_t) t * (size_t) n_embd;
             for (int r = 0; r < k; ++r) {
                 const int64_t idx = (int64_t) t * k + r;
-                if (!foreign_->owns(idx)) continue;
                 const float w = h_rw_[(size_t) idx];
                 const float* row = h_helper_rows_.data() + (size_t) idx * (size_t) n_embd;
                 for (int64_t o = 0; o < n_embd; ++o) y_t[o] += w * row[o];
-                ++helper_expert_evals_;
+                if (foreign_->owns(idx)) ++helper_expert_evals_;
             }
         }
         return true;
@@ -565,6 +579,7 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
     token_embd_host_ = gguf_->find("token_embd.weight");
     if (token_embd_host_ == nullptr ||
         !check_shape2(*token_embd_host_, g.n_embd, g.vocab_padded, err) ||
+        !check_mmap_bounds(*gguf_, *token_embd_host_, err) ||
         !upload_tensor("token_embd_norm.weight", tok_norm_, err) ||
         !upload_tensor("output.weight", output_, err) ||
         !upload_tensor("output_norm.weight", output_norm_, err) ||
@@ -661,7 +676,9 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
         pb.ffn_down_exps_scale = gguf_->find(p + "ffn_down_exps.scale");
         if (pb.ffn_gate_up_exps == nullptr || pb.ffn_down_exps == nullptr ||
             !check_shape3(*pb.ffn_gate_up_exps, g.n_embd, 2 * g.n_ff, g.n_expert, err) ||
-            !check_shape3(*pb.ffn_down_exps, g.n_ff, g.n_embd, g.n_expert, err)) {
+            !check_shape3(*pb.ffn_down_exps, g.n_ff, g.n_embd, g.n_expert, err) ||
+            !check_mmap_bounds(*gguf_, *pb.ffn_gate_up_exps, err) ||
+            !check_mmap_bounds(*gguf_, *pb.ffn_down_exps, err)) {
             if (pb.ffn_gate_up_exps == nullptr || pb.ffn_down_exps == nullptr) {
                 err = "inkling_session: missing expert tensor on blk." + std::to_string(b);
             }
@@ -677,7 +694,7 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
                 err = std::string("inkling_session: invalid ") + what + " on blk." + std::to_string(b);
                 return false;
             }
-            return true;
+            return check_mmap_bounds(*gguf_, *st, err);
         };
         if (!check_scale(pb.ffn_gate_up_exps_scale, "ffn_gate_up_exps.scale") ||
             !check_scale(pb.ffn_down_exps_scale, "ffn_down_exps.scale")) {
@@ -878,6 +895,13 @@ bool InklingSession::reset(std::string& err, void* stream) {
                                      : cudaMemset(ring, 0, ring_bytes);
         if (e != cudaSuccess) {
             err = std::string("inkling_session: failed zeroing shortconv ring: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    if (stream != nullptr) {
+        const cudaError_t se = cudaStreamSynchronize((cudaStream_t) stream);
+        if (se != cudaSuccess) {
+            err = std::string("inkling_session: reset stream sync failed: ") + cudaGetErrorString(se);
             return false;
         }
     }

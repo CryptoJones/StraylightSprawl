@@ -1947,17 +1947,21 @@ struct PcieAuto {
     }
 };
 
-static int32_t inkling2_argmax(const float* row, int64_t vocab) {
+static bool inkling2_argmax(const float* row, int64_t vocab, int32_t& out_id, std::string& err) {
     int32_t best = 0;
-    float best_v = -1e30f;
+    float best_v = -std::numeric_limits<float>::infinity();
     for (int64_t i = 0; i < vocab; ++i) {
-        if (!std::isfinite(row[i])) continue;
+        if (!std::isfinite(row[i])) {
+            err = "inkling2: non-finite logit at index " + std::to_string(i);
+            return false;
+        }
         if (row[i] > best_v) {
             best_v = row[i];
             best = (int32_t) i;
         }
     }
-    return best;
+    out_id = best;
+    return true;
 }
 
 static void inkling2_serve(const Options& o, strata::core::InklingSession& session) {
@@ -1970,8 +1974,13 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
     constexpr int kInklingBatch = 8;
     std::string line;
     while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "QUIT") break;
         if (line.rfind("GEN ", 0) != 0) {
-            if (!line.empty() && line != "STOP") std::printf("ERR unknown command\n");
+            if (!line.empty() && line != "STOP") {
+                std::printf("ERR unknown command\n");
+                std::fflush(stdout);
+            }
             continue;
         }
         std::vector<std::string> f;
@@ -1984,15 +1993,17 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
             continue;
         }
         int max_new = 0;
-        try {
-            max_new = std::stoi(f[1]);
-        } catch (...) {
-            std::printf("ERR bad max_new\n");
-            std::fflush(stdout);
-            continue;
+        {
+            const auto parsed = std::from_chars(f[1].data(), f[1].data() + f[1].size(), max_new);
+            if (parsed.ec != std::errc{} || parsed.ptr != f[1].data() + f[1].size() || max_new < 0) {
+                std::printf("ERR bad max_new\n");
+                std::fflush(stdout);
+                continue;
+            }
         }
         std::vector<int32_t> ids;
-        for (size_t i = 2; i < f.size(); ++i) {
+        bool bad_ids = false;
+        for (size_t i = 2; i < f.size() && !bad_ids; ++i) {
             if (f[i].find('=') != std::string::npos) continue;   // sampling key=value
             size_t from = 0;
             while (from < f[i].size()) {
@@ -2000,17 +2011,23 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
                 std::string part = f[i].substr(from, comma == std::string::npos ? std::string::npos
                                                                                : comma - from);
                 if (!part.empty()) {
-                    long long id = 0;
-                    try {
-                        id = std::stoll(part);
-                    } catch (...) {
-                        continue;
+                    int64_t id = 0;
+                    const auto parsed = std::from_chars(part.data(), part.data() + part.size(), id);
+                    if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() || id < 0 ||
+                        id >= vocab) {
+                        bad_ids = true;
+                        break;
                     }
-                    if (id >= 0 && id < vocab) ids.push_back((int32_t) id);
+                    ids.push_back((int32_t) id);
                 }
                 if (comma == std::string::npos) break;
                 from = comma + 1;
             }
+        }
+        if (bad_ids || ids.empty()) {
+            std::printf("ERR bad token ids\n");
+            std::fflush(stdout);
+            continue;
         }
         std::string err;
         if (!session.reset(err)) {
@@ -2018,10 +2035,10 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
             std::fflush(stdout);
             continue;
         }
-        if (ids.empty()) ids.push_back(1);
         std::vector<float> logits;
         int64_t pos = 0;
         bool ok = true;
+        const auto t_prompt0 = Clock::now();
         for (size_t off = 0; off < ids.size(); off += kInklingBatch) {
             const int n = (int) std::min<size_t>(kInklingBatch, ids.size() - off);
             if (!session.forward_tokens(ids.data() + off, n, pos, logits, err)) {
@@ -2030,8 +2047,18 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
             }
             pos += n;
         }
-        int32_t next = ok && !logits.empty() ? inkling2_argmax(logits.data() + logits.size() - vocab, vocab) : 0;
+        const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_prompt0).count();
+        int32_t next = 0;
+        if (ok && max_new > 0) {
+            if (logits.size() < (size_t) vocab) {
+                ok = false;
+                err = "inkling2: missing prompt logits";
+            } else {
+                ok = inkling2_argmax(logits.data() + logits.size() - vocab, vocab, next, err);
+            }
+        }
         int emitted = 0;
+        const auto t_dec0 = Clock::now();
         while (ok && emitted < max_new) {
             std::printf("T %d\n", next);
             std::fflush(stdout);
@@ -2042,11 +2069,17 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
                 break;
             }
             ++pos;
-            next = inkling2_argmax(logits.data(), vocab);
+            ok = inkling2_argmax(logits.data(), vocab, next, err);
         }
-        if (!ok) std::printf("ERR %s\n", err.c_str());
+        const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
+        if (!ok) {
+            // serve/server.py treats ERR as terminal for the request (no DONE follows).
+            std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
         // serve/server.py's done_fields() reads positional fields: generated prompt_tokens prompt_ms decode_ms finish.
-        std::printf("DONE %d %zu 0 0 %s\n", emitted, ids.size(), ok ? "stop" : "error");
+        std::printf("DONE %d %zu %.2f %.2f stop\n", emitted, ids.size(), prompt_ms, decode_ms);
         std::fflush(stdout);
     }
 }

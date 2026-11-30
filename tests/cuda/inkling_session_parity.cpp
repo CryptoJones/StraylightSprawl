@@ -669,16 +669,24 @@ struct ProcessResult {
     std::string output;
 };
 
-ProcessResult run_process(const std::string& exe, const std::vector<std::string>& args) {
-    int pipefd[2];
-    require(::pipe(pipefd) == 0, "pipe() failed");
+ProcessResult run_process_with_stdin(const std::string& exe, const std::vector<std::string>& args,
+                                       const std::string* stdin_data) {
+    int outpipe[2];
+    int inpipe[2] = {-1, -1};
+    require(::pipe(outpipe) == 0, "pipe() failed");
+    if (stdin_data != nullptr) require(::pipe(inpipe) == 0, "stdin pipe() failed");
     const pid_t pid = ::fork();
     require(pid >= 0, "fork() failed");
     if (pid == 0) {
-        ::close(pipefd[0]);
-        ::dup2(pipefd[1], STDOUT_FILENO);
-        ::dup2(pipefd[1], STDERR_FILENO);
-        ::close(pipefd[1]);
+        ::close(outpipe[0]);
+        ::dup2(outpipe[1], STDOUT_FILENO);
+        ::dup2(outpipe[1], STDERR_FILENO);
+        ::close(outpipe[1]);
+        if (stdin_data != nullptr) {
+            ::close(inpipe[1]);
+            ::dup2(inpipe[0], STDIN_FILENO);
+            ::close(inpipe[0]);
+        }
         std::vector<char*> argv;
         argv.reserve(args.size() + 2);
         argv.push_back(const_cast<char*>(exe.c_str()));
@@ -687,19 +695,47 @@ ProcessResult run_process(const std::string& exe, const std::vector<std::string>
         ::execv(exe.c_str(), argv.data());
         ::_exit(127);
     }
-    ::close(pipefd[1]);
+    ::close(outpipe[1]);
+    if (stdin_data != nullptr) {
+        ::close(inpipe[0]);
+        size_t off = 0;
+        while (off < stdin_data->size()) {
+            const ssize_t w = ::write(inpipe[1], stdin_data->data() + off, stdin_data->size() - off);
+            if (w <= 0) break;
+            off += (size_t) w;
+        }
+        ::close(inpipe[1]);
+    }
     ProcessResult res;
     char buf[1024];
     for (;;) {
-        const ssize_t n = ::read(pipefd[0], buf, sizeof buf);
+        const ssize_t n = ::read(outpipe[0], buf, sizeof buf);
         if (n <= 0) break;
         res.output.append(buf, (size_t) n);
     }
-    ::close(pipefd[0]);
+    ::close(outpipe[0]);
     int status = 0;
     require(::waitpid(pid, &status, 0) == pid, "waitpid() failed");
     res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     return res;
+}
+
+ProcessResult run_process(const std::string& exe, const std::vector<std::string>& args) {
+    return run_process_with_stdin(exe, args, nullptr);
+}
+
+std::vector<std::string> split_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) nl = text.size();
+        std::string line = text.substr(start, nl - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        start = nl + 1;
+    }
+    return lines;
 }
 
 void assert_all_finite(const std::vector<float>& vals, size_t expected_size, const char* label) {
@@ -820,6 +856,30 @@ int main() {
         part_hcfg.max_slots = 40;
         run_case("f32_helper_partial40", f32_gguf, &part_hcfg, 1e-4f, 2e-3f);
 
+        // Direct helper vs non-helper parity across 8-token batch + 10-token (8+2) chunked forward and reset().
+        {
+            const std::vector<int32_t> long_prompt{1, 17, 42, 5, 9, 13, 21, 33, 44, 55};
+            auto run_chunked = [&](const fs::path& gguf_path, const strata::core::InklingHelperConfig* hcfg,
+                                   bool kv_q8) -> std::vector<float> {
+                strata::core::InklingSession sess;
+                require(sess.open(gguf_path.string(), 64, 32, kv_q8, herr, 8, hcfg), herr);
+                std::vector<float> l8, l2, l8_again;
+                require(sess.forward_tokens(long_prompt.data(), 8, 0, l8, herr), herr);
+                require(sess.forward_tokens(long_prompt.data() + 8, 2, 8, l2, herr), herr);
+                require(sess.reset(herr), herr);
+                require(sess.forward_tokens(long_prompt.data(), 8, 0, l8_again, herr), herr);
+                assert_close(l8_again, l8, 1e-5f, 1e-5f, "reset_repeat_batch8");
+                std::vector<float> all = std::move(l8);
+                all.insert(all.end(), l2.begin(), l2.end());
+                return all;
+            };
+            const auto q8_cpu_10 = run_chunked(q8_gguf, nullptr, true);
+            const auto q8_hlp_full_10 = run_chunked(q8_gguf, &full_hcfg, true);
+            const auto q8_hlp_part_10 = run_chunked(q8_gguf, &part_hcfg, true);
+            assert_close(q8_hlp_full_10, q8_cpu_10, 1e-4f, 1e-4f, "q8_kvq8_helper_full_vs_cpu_10");
+            assert_close(q8_hlp_part_10, q8_cpu_10, 1e-4f, 1e-4f, "q8_kvq8_helper_part40_vs_cpu_10");
+        }
+
         {
             setenv("INKLING2_MOCK_DETERMINISTIC", "1", 1);
             strata::core::InklingSession det_sess;
@@ -866,6 +926,65 @@ int main() {
             require(r_bad.exit_code != 0, "expected --resident-experts + --expert-cache-device1 refusal");
             std::printf("  ok %-34s rejected CUDA remote cache with --resident-experts (rc=%d)\n",
                         "cli_inkling2_s2_refusal", r_bad.exit_code);
+
+            // --serve protocol parity: prompt chunking (10 = 8 + 2), ERR without stray DONE, reset() between
+            // requests, prefill-only GEN 0, clean QUIT, and helper vs non-helper token parity.
+            const std::string serve_script =
+                "GEN 3 temperature=1.0 1,17,42,5,9,13,21,33,44,55\n"
+                "GEN 3 not_an_id\n"
+                "GEN 3 1,17,42,5,9,13,21,33,44,55\n"
+                "GEN 0 1,17\n"
+                "QUIT\n";
+            const ProcessResult s_cpu = run_process_with_stdin(
+                strata_bin, {"--serve", "--inkling2", q8_gguf.string(), "--max-context", "64", "--kv", "int8"},
+                &serve_script);
+            const ProcessResult s_hlp = run_process_with_stdin(
+                strata_bin,
+                {"--serve", "--inkling2", q8_gguf.string(), "--max-context", "64", "--kv", "int8",
+                 "--helper-worker", mock_path, "--helper-device", "0", "--resident-experts"},
+                &serve_script);
+            require(s_cpu.exit_code == 0, "serve CPU exit != 0: " + s_cpu.output);
+            require(s_hlp.exit_code == 0, "serve helper exit != 0: " + s_hlp.output);
+
+            auto extract_serve_protocol = [](const std::string& out) -> std::vector<std::string> {
+                std::vector<std::string> proto;
+                for (const std::string& l : split_lines(out)) {
+                    if (l.rfind("READY ", 0) == 0 || l.rfind("T ", 0) == 0 || l.rfind("DONE ", 0) == 0 ||
+                        l.rfind("ERR ", 0) == 0) {
+                        // Normalize timing fields in DONE so CPU vs helper compare identically.
+                        if (l.rfind("DONE ", 0) == 0) {
+                            std::vector<std::string> parts;
+                            size_t pos = 0;
+                            while (pos < l.size()) {
+                                size_t sp = l.find(' ', pos);
+                                if (sp == std::string::npos) sp = l.size();
+                                if (sp > pos) parts.push_back(l.substr(pos, sp - pos));
+                                pos = sp + 1;
+                            }
+                            require(parts.size() == 6, "unexpected DONE field count: " + l);
+                            proto.push_back(parts[0] + " " + parts[1] + " " + parts[2] + " " + parts[5]);
+                        } else {
+                            proto.push_back(l);
+                        }
+                    }
+                }
+                return proto;
+            };
+
+            const auto p_cpu = extract_serve_protocol(s_cpu.output);
+            const auto p_hlp = extract_serve_protocol(s_hlp.output);
+            require(p_cpu.size() == 11, "unexpected serve protocol line count: " + s_cpu.output);
+            require(p_cpu[0] == "READY 64", "missing READY 64");
+            require(p_cpu[4] == "DONE 3 10 stop", "unexpected first DONE: " + p_cpu[4]);
+            require(p_cpu[5] == "ERR bad token ids", "expected ERR on bad token ids: " + p_cpu[5]);
+            require(p_cpu[6] == p_cpu[1] && p_cpu[7] == p_cpu[2] && p_cpu[8] == p_cpu[3],
+                    "serve reset() repeat request diverged");
+            require(p_cpu[9] == "DONE 3 10 stop", "unexpected second DONE: " + p_cpu[9]);
+            require(p_cpu[10] == "DONE 0 2 stop", "unexpected GEN 0 DONE: " + p_cpu[10]);
+            require(p_cpu == p_hlp, "serve CPU vs helper protocol/token mismatch:\nCPU:\n" + s_cpu.output +
+                                        "\nHLP:\n" + s_hlp.output);
+            std::printf("  ok %-34s tokens=[%s, %s, %s] (CPU == helper)\n", "serve_inkling2_parity",
+                        p_cpu[1].c_str(), p_cpu[2].c_str(), p_cpu[3].c_str());
         }
 
         std::printf("inkling_session_parity: PASS\n");

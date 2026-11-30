@@ -15,65 +15,8 @@ namespace cuda {
 
 namespace {
 
-// E2M1 value lookup table in device memory
-__constant__ int8_t d_e2m1_values[16] = {
-    0, 1, 2, 3, 4, 6, 8, 12,
-    0, -1, -2, -3, -4, -6, -8, -12
-};
-
-// Decode UE4M3 scale byte to float (device version)
-// Applies 0.5x factor per llama.cpp NVFP4 convention
-__device__ __forceinline__ float ue4m3_to_float_dev(uint8_t v) {
-    const uint32_t sign = (v >> 7) & 1;
-    const uint32_t exp = (v >> 3) & 0xF;
-    const uint32_t mant = v & 0x7;
-
-    float val;
-    if (exp == 0) {
-        // Subnormal
-        val = (1.0f / 128.0f) * (static_cast<float>(mant) / 8.0f);
-    } else {
-        // Normal
-        val = static_cast<float>(1 << (exp - 7)) * (1.0f + static_cast<float>(mant) / 8.0f);
-    }
-    // Apply 0.5x factor per llama.cpp NVFP4 convention
-    return (sign ? -val : val) * 0.5f;
-}
-
-// Dequantize one NVFP4 block (64 elements) to FP32
-// NVFP4 uses split-8 packing (matching ggml block_nvfp4 layout):
-//   - Elements 0-31: lo nibbles of bytes 0-31
-//   - Elements 32-63: hi nibbles of bytes 0-31
-// Sub-blocks: 0 = elements 0-15, 1 = elements 16-31, 2 = elements 32-47, 3 = elements 48-63
-__device__ void dequant_nvfp4_block(const NVFP4Block* block, float* out) {
-    // Decode scales for each sub-block
-    float scales[4];
-    #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        scales[s] = ue4m3_to_float_dev(block->d[s]);
-    }
-
-    // Split-8 packing: lo nibbles for elements 0-31, hi nibbles for elements 32-63
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        const uint8_t byte = block->qs[i];
-        const uint8_t lo = byte & 0xF;
-        const uint8_t hi = (byte >> 4) & 0xF;
-
-        // Lo nibble -> element i (sub-block 0 or 1)
-        const int subblock_lo = i / 16;  // 0 for i<16, 1 for i>=16
-        out[i] = scales[subblock_lo] * static_cast<float>(d_e2m1_values[lo]);
-
-        // Hi nibble -> element 32+i (sub-block 2 or 3)
-        const int subblock_hi = 2 + (i / 16);  // 2 for i<16, 3 for i>=16
-        out[32 + i] = scales[subblock_hi] * static_cast<float>(d_e2m1_values[hi]);
-    }
-}
-
 // Kernel: dequantize NVFP4 row to FP32
-// grid: (n_blocks, 1, 1), block: (64, 1, 1)
-// Each thread handles one element
-// NVFP4 uses split-8 packing: elements 0-31 from lo nibbles, elements 32-63 from hi nibbles
+// grid covers n_elements threads. Each thread writes one ggml-ordered element.
 __global__ void dequant_nvfp4_row_kernel(
     const NVFP4Block* __restrict__ src,
     float* __restrict__ dst,
@@ -83,23 +26,8 @@ __global__ void dequant_nvfp4_row_kernel(
     if (tid >= n_elements) return;
 
     const int64_t block_idx = tid / kNVFP4BlockSize;
-    const int64_t elem_in_block = tid % kNVFP4BlockSize;
-
-    // Decode scales for the sub-block containing this element
-    const int subblock = elem_in_block / kNVFP4SubBlockSize;
-    const float scale = ue4m3_to_float_dev(src[block_idx].d[subblock]);
-
-    // Split-8 packing: elements 0-31 from lo nibbles, elements 32-63 from hi nibbles
-    uint8_t nibble;
-    if (elem_in_block < 32) {
-        // Lo nibble of byte elem_in_block
-        nibble = src[block_idx].qs[elem_in_block] & 0xF;
-    } else {
-        // Hi nibble of byte (elem_in_block - 32)
-        nibble = (src[block_idx].qs[elem_in_block - 32] >> 4) & 0xF;
-    }
-
-    dst[tid] = scale * static_cast<float>(d_e2m1_values[nibble]);
+    const int elem_in_block = static_cast<int>(tid % kNVFP4BlockSize);
+    dst[tid] = nvfp4_dequant_element(src[block_idx], elem_in_block);
 }
 
 // Kernel: compute dot product of FP32 activation with NVFP4 weight row
@@ -119,21 +47,14 @@ __global__ void matvec_nvfp4_kernel(
     const int64_t n_blocks_per_row = n_in / kNVFP4BlockSize;
     const int tid = threadIdx.x;
 
-    // Each thread computes partial sum over one NVFP4 block
+    // Each thread walks blocks of this row. A row can be longer than the block size.
     float partial_sum = 0.0f;
-
-    if (tid < n_blocks_per_row) {
-        const NVFP4Block* w_block = weights + row * n_blocks_per_row + tid;
-        const int64_t x_offset = tid * kNVFP4BlockSize;
-
-        // Decode the weight block
-        float w_vals[kNVFP4BlockSize];
-        dequant_nvfp4_block(w_block, w_vals);
-
-        // Dot product with activation
+    for (int64_t b = tid; b < n_blocks_per_row; b += blockDim.x) {
+        const NVFP4Block* w_block = weights + row * n_blocks_per_row + b;
+        const float* xb = x + b * kNVFP4BlockSize;
         #pragma unroll
         for (int i = 0; i < kNVFP4BlockSize; ++i) {
-            partial_sum += w_vals[i] * x[x_offset + i];
+            partial_sum += nvfp4_dequant_element(*w_block, i) * xb[i];
         }
     }
 

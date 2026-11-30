@@ -1939,4 +1939,13 @@ if(STRATA_BUILD_INKLING2_TESTS AND STRATA_ENABLE_HIP AND TARGET strata_helper_in
   target_link_libraries(inkling2_hip_helper_parity PRIVATE strata_inkling2_cpu_ref strata_hip_runtime dl)
   add_test(NAME inkling2_hip_helper_parity COMMAND inkling2_hip_helper_parity)
   set_tests_properties(inkling2_hip_helper_parity PROPERTIES TIMEOUT 300)
+
+  # Real-weight diagnostics: CPU reference vs HIP helper per stage, and logits with/without helper.
+  add_executable(hip_oracle_helper_compare tools/hip_oracle_helper_compare.cpp)
+  target_include_directories(hip_oracle_helper_compare PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hip_oracle_helper_compare PRIVATE strata_inkling2_cpu_ref strata_hip_runtime dl)
+
+  add_executable(hip_oracle_logits_compare tools/hip_oracle_logits_compare.cpp)
+  target_include_directories(hip_oracle_logits_compare PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hip_oracle_logits_compare PRIVATE strata_artifact strata_core dl)
 endif()

@@ -38,11 +38,14 @@ constexpr int64_t kInkling2NExpertUsed = 8; // top-k experts per token
 constexpr float kInkling2ActBeta = 4.0f;        // gate softcap
 constexpr float kInkling2ActLinearBeta = 25.0f; // up/linear softcap
 
-// One expert's weight blob layout (NVFP4 format with companion scales)
-// Design doc section 1.3: ffn_gate_up_exps.scale and ffn_down_exps.scale are F32 per-expert arrays
+// One expert's weight blob layout (NVFP4 format with companion scales).
+// Bytes are the GGUF tensors copied per expert, ne[0] contiguous:
+//   gate_up: (2*n_ff_exp) rows of n_embd. Rows [0, n_ff) are gate, [n_ff, 2*n_ff) are up.
+//   down: n_embd rows of n_ff_exp.
+// ffn_gate_up_exps.scale and ffn_down_exps.scale are F32 per-expert arrays.
 struct NVFP4ExpertBlob {
-    const uint8_t* gate_up;  // [n_embd, 2*n_ff_exp] in NVFP4, gate rows 0..n_ff_exp-1, up rows n_ff_exp..2*n_ff_exp-1
-    const uint8_t* down;     // [n_ff_exp, n_embd] in NVFP4
+    const uint8_t* gate_up;  // (2*n_ff_exp) NVFP4 rows of n_embd
+    const uint8_t* down;     // n_embd NVFP4 rows of n_ff_exp
     float gate_up_scale;     // per-expert F32 scale for gate_up output (1.0 if non-NVFP4)
     float down_scale;        // per-expert F32 scale for down output (1.0 if non-NVFP4)
     size_t gate_up_bytes;    // nvfp4_row_bytes(2*n_ff_exp) * n_embd
@@ -51,12 +54,10 @@ struct NVFP4ExpertBlob {
 
 // Compute bytes needed for one NVFP4 expert blob
 inline size_t nvfp4_expert_blob_bytes(int64_t n_embd, int64_t n_ff_exp) {
-    // gate_up: n_embd rows of (2*n_ff_exp) NVFP4 values
-    // down: n_ff_exp rows of n_embd NVFP4 values
-    // Each row is (n / 64) * 36 bytes
-    const size_t gu_row_bytes = static_cast<size_t>((2 * n_ff_exp) / 64) * 36;
-    const size_t d_row_bytes = static_cast<size_t>(n_embd / 64) * 36;
-    return n_embd * gu_row_bytes + n_ff_exp * d_row_bytes;
+    // gate_up: (2*n_ff_exp) rows of n_embd. down: n_embd rows of n_ff_exp.
+    const size_t gu_bytes = static_cast<size_t>(2 * n_ff_exp) * nvfp4_row_bytes(n_embd);
+    const size_t down_bytes = static_cast<size_t>(n_embd) * nvfp4_row_bytes(n_ff_exp);
+    return gu_bytes + down_bytes;
 }
 
 // Routing result for one token

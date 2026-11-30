@@ -114,66 +114,8 @@ size_t align256(size_t bytes) { return (bytes + 255) / 256 * 256; }
 // Import inkling2 types for convenience
 using namespace strata::inkling2;
 
-// E2M1 value lookup table in device memory
-__constant__ int8_t d_e2m1_values_hip[16] = {
-    0, 1, 2, 3, 4, 6, 8, 12,
-    0, -1, -2, -3, -4, -6, -8, -12
-};
-
-// Decode UE4M3 scale byte to float (device version)
-// Applies 0.5x factor per llama.cpp NVFP4 convention
-__device__ __forceinline__ float ue4m3_to_float_hip(uint8_t v) {
-    const uint32_t sign = (v >> 7) & 1;
-    const uint32_t exp = (v >> 3) & 0xF;
-    const uint32_t mant = v & 0x7;
-
-    float val;
-    if (exp == 0) {
-        // Subnormal
-        val = (1.0f / 128.0f) * (static_cast<float>(mant) / 8.0f);
-    } else {
-        // Normal: 2^(exp-7) * (1 + mant/8)
-        // Use float exponentiation to handle negative exponents correctly
-        int exp_val = static_cast<int>(exp) - 7;
-        float pow2 = (exp_val >= 0) ? static_cast<float>(1 << exp_val)
-                                    : (1.0f / static_cast<float>(1 << (-exp_val)));
-        val = pow2 * (1.0f + static_cast<float>(mant) / 8.0f);
-    }
-    // Apply 0.5x factor per llama.cpp NVFP4 convention
-    return (sign ? -val : val) * 0.5f;
-}
-
-// Dequantize one NVFP4 block (64 elements) to FP32
-// NVFP4 uses split-8 packing (matching ggml block_nvfp4 layout):
-//   - Elements 0-31: lo nibbles of bytes 0-31
-//   - Elements 32-63: hi nibbles of bytes 0-31
-// Sub-blocks: 0 = elements 0-15, 1 = elements 16-31, 2 = elements 32-47, 3 = elements 48-63
-__device__ void dequant_nvfp4_block_hip(const NVFP4Block* block, float* out) {
-    // Decode scales for each sub-block
-    float scales[4];
-    #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        scales[s] = ue4m3_to_float_hip(block->d[s]);
-    }
-
-    // Split-8 packing: lo nibbles for elements 0-31, hi nibbles for elements 32-63
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        const uint8_t byte = block->qs[i];
-        const uint8_t lo = byte & 0xF;
-        const uint8_t hi = (byte >> 4) & 0xF;
-
-        // Lo nibble -> element i (sub-block 0 or 1)
-        const int subblock_lo = i / 16;  // 0 for i<16, 1 for i>=16
-        out[i] = scales[subblock_lo] * static_cast<float>(d_e2m1_values_hip[lo]);
-
-        // Hi nibble -> element 32+i (sub-block 2 or 3)
-        const int subblock_hi = 2 + (i / 16);  // 2 for i<16, 3 for i>=16
-        out[32 + i] = scales[subblock_hi] * static_cast<float>(d_e2m1_values_hip[hi]);
-    }
-}
-
-// Kernel: compute dot product of FP32 activation with NVFP4 weight row
+// Row-wise GEMV. weights are ggml order: n_out contiguous rows of n_in elements.
+// y[row] = dot(x, row). Dequant matches ggml dequantize_row_nvfp4.
 __global__ void matvec_nvfp4_kernel_hip(
     const NVFP4Block* __restrict__ weights,
     const float* __restrict__ x,
@@ -187,30 +129,20 @@ __global__ void matvec_nvfp4_kernel_hip(
     const int64_t n_blocks_per_row = n_in / kNVFP4BlockSize;
     const int tid = threadIdx.x;
 
-    // Each thread computes partial sum over one NVFP4 block
     float partial_sum = 0.0f;
-
-    if (tid < n_blocks_per_row) {
-        const NVFP4Block* w_block = weights + row * n_blocks_per_row + tid;
-        const int64_t x_offset = tid * kNVFP4BlockSize;
-
-        // Decode the weight block
-        float w_vals[kNVFP4BlockSize];
-        dequant_nvfp4_block_hip(w_block, w_vals);
-
-        // Dot product with activation
+    for (int64_t b = tid; b < n_blocks_per_row; b += blockDim.x) {
+        const NVFP4Block* w_block = weights + row * n_blocks_per_row + b;
+        const float* xb = x + b * kNVFP4BlockSize;
         #pragma unroll
         for (int i = 0; i < kNVFP4BlockSize; ++i) {
-            partial_sum += w_vals[i] * x[x_offset + i];
+            partial_sum += nvfp4_dequant_element(*w_block, i) * xb[i];
         }
     }
 
-    // Reduce within block
     __shared__ float sdata[64];
     sdata[tid] = partial_sum;
     __syncthreads();
 
-    // Tree reduction
     for (int s = 32; s > 0; s >>= 1) {
         if (tid < s) {
             sdata[tid] += sdata[tid + s];
@@ -220,70 +152,6 @@ __global__ void matvec_nvfp4_kernel_hip(
 
     if (tid == 0) {
         y[row] = sdata[0];
-    }
-}
-
-// Kernel: transposed matvec - compute y[col] = sum_i x[i] * W[i, col]
-// where W is [n_rows, n_cols] in row-major NVFP4 format
-// This is needed because the weight matrix is stored as [n_embd, n_out]
-// but we need to compute x @ W (column-wise reduction), not W @ x (row-wise)
-__global__ void matvec_nvfp4_transposed_kernel_hip(
-    const NVFP4Block* __restrict__ weights,  // [n_rows, n_cols] in NVFP4
-    const float* __restrict__ x,              // [n_rows]
-    float* __restrict__ y,                    // [n_cols]
-    int64_t n_rows,
-    int64_t n_cols)
-{
-    // Each block computes one output column
-    const int64_t col = blockIdx.x;
-    if (col >= n_cols) return;
-
-    const int tid = threadIdx.x;
-    const int n_threads = blockDim.x;
-
-    // Each thread handles a subset of rows
-    float partial_sum = 0.0f;
-
-    for (int64_t row = tid; row < n_rows; row += n_threads) {
-        // Get the weight element W[row, col]
-        // In NVFP4 format, element at (row, col) is in:
-        //   - row has n_cols elements, stored in (n_cols / 64) NVFP4 blocks
-        //   - element col is in block (col / 64) of row `row`, at position (col % 64)
-        const int64_t n_blocks_per_row = n_cols / kNVFP4BlockSize;
-        const int64_t block_idx = row * n_blocks_per_row + (col / kNVFP4BlockSize);
-        const int elem_in_block = col % kNVFP4BlockSize;
-
-        // Dequantize the specific element
-        const NVFP4Block* block = weights + block_idx;
-        const int subblock = elem_in_block / kNVFP4SubBlockSize;
-        const float scale = ue4m3_to_float_hip(block->d[subblock]);
-
-        uint8_t nibble;
-        if (elem_in_block < 32) {
-            nibble = block->qs[elem_in_block] & 0xF;
-        } else {
-            nibble = (block->qs[elem_in_block - 32] >> 4) & 0xF;
-        }
-
-        const float w_val = scale * static_cast<float>(d_e2m1_values_hip[nibble]);
-        partial_sum += x[row] * w_val;
-    }
-
-    // Reduce within block
-    __shared__ float sdata[256];
-    sdata[tid] = partial_sum;
-    __syncthreads();
-
-    // Tree reduction
-    for (int s = n_threads / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] += sdata[tid + s];
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        y[col] = sdata[0];
     }
 }
 
@@ -321,29 +189,11 @@ __global__ void situ_kernel_hip(
     out[tid] = (beta * tanhf(g_scaled) * sigmoid_g) * (linear_beta * tanhf(u_scaled));
 }
 
-// Debug kernel: dequantize a single NVFP4 block (64 elements)
+// Debug kernel: dequantize a single NVFP4 block (64 elements) in ggml order.
 __global__ void dequant_block_debug_kernel(const NVFP4Block* block, float* out) {
     const int tid = threadIdx.x;
     if (tid >= 64) return;
-
-    // Decode scales
-    float scales[4];
-    for (int s = 0; s < 4; ++s) {
-        scales[s] = ue4m3_to_float_hip(block->d[s]);
-    }
-
-    // Split-8 packing
-    if (tid < 32) {
-        // Lo nibble -> element tid
-        const int subblock = tid / 16;
-        const uint8_t nibble = block->qs[tid] & 0xF;
-        out[tid] = scales[subblock] * static_cast<float>(d_e2m1_values_hip[nibble]);
-    } else {
-        // Hi nibble -> element tid
-        const int subblock = 2 + (tid - 32) / 16;
-        const uint8_t nibble = (block->qs[tid - 32] >> 4) & 0xF;
-        out[tid] = scales[subblock] * static_cast<float>(d_e2m1_values_hip[nibble]);
-    }
+    out[tid] = nvfp4_dequant_element(*block, tid);
 }
 
 // Public HIP API functions
@@ -353,16 +203,8 @@ void dequant_block_debug(const NVFP4Block* block, float* out, cudaStream_t strea
 
 void matvec_nvfp4_hip(const NVFP4Block* weights, const float* x, float* y,
                       int64_t n_out, int64_t n_in, cudaStream_t stream) {
+    // 64 threads cover a row of any length; Inkling 2 Mini rows are 18 or 36 blocks.
     matvec_nvfp4_kernel_hip<<<n_out, 64, 0, stream>>>(weights, x, y, n_out, n_in);
-}
-
-// Transposed matvec: y[col] = sum_i x[i] * W[i, col]
-// where W is [n_rows, n_cols] in NVFP4 row-major format
-void matvec_nvfp4_transposed_hip(const NVFP4Block* weights, const float* x, float* y,
-                                  int64_t n_rows, int64_t n_cols, cudaStream_t stream) {
-    // Each block computes one output column, use 256 threads per block
-    const int threads = 256;
-    matvec_nvfp4_transposed_kernel_hip<<<n_cols, threads, 0, stream>>>(weights, x, y, n_rows, n_cols);
 }
 
 void scale_vector_hip(float* x, int64_t n, float scale, cudaStream_t stream) {
@@ -622,9 +464,9 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
             const float* xt = d->d_x + (size_t) tok * H;
             float* outt = d->d_out + (size_t) i * H;
 
-            // Step 1: gate_up = x @ gate_up_weights (NVFP4 transposed matvec)
-            // gate_up weights are [n_embd, 2*n_ff_exp], compute x @ W (column-wise)
-            matvec_nvfp4_transposed_hip(gate_up_ptr, xt, d_gate_up, d->n_embd, 2 * d->n_ff_exp, d->stream);
+            // Step 1: gate and up. GGUF stores (2*n_ff) contiguous rows of n_embd.
+            // Row i < n_ff is gate[i]; row n_ff+i is up[i]. y[row] = dot(x, row).
+            matvec_nvfp4_hip(gate_up_ptr, xt, d_gate_up, 2 * d->n_ff_exp, d->n_embd, d->stream);
 
             // Multiply by companion scale
             scale_vector_hip(d_gate_up, 2 * d->n_ff_exp, gate_up_scale, d->stream);
@@ -655,9 +497,9 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
                 std::fprintf(stderr, "\n");
             }
 
-            // Step 3: out_e = ff @ down_weights (NVFP4 transposed matvec)
-            // down weights are [n_ff_exp, n_embd], compute ff @ W (column-wise)
-            matvec_nvfp4_transposed_hip(down_ptr, d_ff, d_expert_out, d->n_ff_exp, d->n_embd, d->stream);
+            // Step 3: down projection. GGUF stores n_embd contiguous rows of n_ff.
+            // out[o] = dot(ff, row o).
+            matvec_nvfp4_hip(down_ptr, d_ff, d_expert_out, d->n_embd, d->n_ff_exp, d->stream);
 
             // Multiply by companion scale
             scale_vector_hip(d_expert_out, d->n_embd, down_scale, d->stream);

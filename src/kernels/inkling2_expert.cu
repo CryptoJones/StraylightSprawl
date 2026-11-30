@@ -165,26 +165,32 @@ int compute_expert_routing_ref(
     return 0;
 }
 
-// Dequantize one NVFP4 row to FP32 (CPU reference)
+// Dot one contiguous NVFP4 row with x. Same block-wise accumulation as cpu_ref.cpp.
+static float dot_nvfp4_row(const NVFP4Block* row, const float* x, int64_t n) {
+    const int64_t n_blocks = n / kNVFP4BlockSize;
+    float sum = 0.0f;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        float partial = 0.0f;
+        const float* xb = x + b * kNVFP4BlockSize;
+        for (int i = 0; i < kNVFP4BlockSize; ++i) {
+            partial += nvfp4_dequant_element(row[b], i) * xb[i];
+        }
+        sum += partial;
+    }
+    return sum;
+}
+
+// Dequantize one NVFP4 row to FP32 (CPU reference).
 void dequant_nvfp4_row_ref(const NVFP4Block* src, float* dst, int64_t n_elements) {
     for (int64_t i = 0; i < n_elements; ++i) {
         const int64_t block_idx = i / kNVFP4BlockSize;
-        const int64_t elem_in_block = i % kNVFP4BlockSize;
-
-        const int subblock = elem_in_block / kNVFP4SubBlockSize;
-        const float scale = ue4m3_to_float(src[block_idx].d[subblock]);
-
-        const int byte_idx = elem_in_block / 2;
-        const int nibble_idx = elem_in_block % 2;
-        const uint8_t byte = src[block_idx].qs[byte_idx];
-        const uint8_t nibble = (byte >> (nibble_idx * 4)) & 0xF;
-
-        dst[i] = scale * static_cast<float>(kE2M1Values[nibble]);
+        const int elem_in_block = static_cast<int>(i % kNVFP4BlockSize);
+        dst[i] = nvfp4_dequant_element(src[block_idx], elem_in_block);
     }
 }
 
-// Compute one expert's output for one token (CPU reference)
-// Uses SITU activation and companion scales
+// Compute one expert's output for one token (CPU reference).
+// gate_up is (2*n_ff_exp) contiguous rows of n_embd; down is n_embd rows of n_ff_exp.
 int compute_single_expert_ref(
     const NVFP4ExpertBlob& blob,
     const float* x,
@@ -194,49 +200,23 @@ int compute_single_expert_ref(
     float act_linear_beta,
     float* out)
 {
-    // Step 1: gate_up = x @ gate_up_weights * gate_up_scale
-    // gate_up_exps is [n_embd, 2*n_ff_exp], stored as n_embd rows of 2*n_ff_exp values
-    // Design doc section 2.4: multiply by companion scale
-    std::vector<float> gate_up(2 * n_ff_exp);
+    const NVFP4Block* gu = reinterpret_cast<const NVFP4Block*>(blob.gate_up);
+    const NVFP4Block* dn = reinterpret_cast<const NVFP4Block*>(blob.down);
+    const int64_t gu_blocks_per_row = n_embd / kNVFP4BlockSize;
+    const int64_t dn_blocks_per_row = n_ff_exp / kNVFP4BlockSize;
 
-    // Dequantize entire gate_up matrix and do matmul
-    const int64_t gu_n_values = n_embd * 2 * n_ff_exp;
-    std::vector<float> gu_weights(gu_n_values);
-    dequant_nvfp4_row_ref(reinterpret_cast<const NVFP4Block*>(blob.gate_up), gu_weights.data(), gu_n_values);
-
-    // matmul: gate_up[col] = sum_i x[i] * gu_weights[i * (2*n_ff_exp) + col]
-    for (int64_t col = 0; col < 2 * n_ff_exp; ++col) {
-        float sum = 0.0f;
-        for (int64_t i = 0; i < n_embd; ++i) {
-            sum += x[i] * gu_weights[i * (2 * n_ff_exp) + col];
-        }
-        gate_up[col] = sum * blob.gate_up_scale;  // Apply companion scale
-    }
-
-    // Step 2: SITU activation (design doc section 2.4)
-    // h = (beta * tanh(g/beta) * sigmoid(g)) * (linear_beta * tanh(u/linear_beta))
     std::vector<float> ff(n_ff_exp);
     for (int64_t i = 0; i < n_ff_exp; ++i) {
-        const float g = gate_up[i];
-        const float u = gate_up[n_ff_exp + i];
+        const float g = dot_nvfp4_row(gu + i * gu_blocks_per_row, x, n_embd) * blob.gate_up_scale;
+        const float u = dot_nvfp4_row(gu + (n_ff_exp + i) * gu_blocks_per_row, x, n_embd) * blob.gate_up_scale;
         const float g_scaled = g / act_beta;
         const float u_scaled = u / act_linear_beta;
         const float sigmoid_g = 1.0f / (1.0f + std::exp(-g));
         ff[i] = (act_beta * std::tanh(g_scaled) * sigmoid_g) * (act_linear_beta * std::tanh(u_scaled));
     }
 
-    // Step 3: out = ff @ down_weights * down_scale
-    const int64_t d_n_values = n_ff_exp * n_embd;
-    std::vector<float> d_weights(d_n_values);
-    dequant_nvfp4_row_ref(reinterpret_cast<const NVFP4Block*>(blob.down), d_weights.data(), d_n_values);
-
-    // matmul: out[j] = sum_i ff[i] * d_weights[i * n_embd + j]
     for (int64_t j = 0; j < n_embd; ++j) {
-        float sum = 0.0f;
-        for (int64_t i = 0; i < n_ff_exp; ++i) {
-            sum += ff[i] * d_weights[i * n_embd + j];
-        }
-        out[j] = sum * blob.down_scale;  // Apply companion scale
+        out[j] = dot_nvfp4_row(dn + j * dn_blocks_per_row, ff.data(), n_ff_exp) * blob.down_scale;
     }
 
     return 0;

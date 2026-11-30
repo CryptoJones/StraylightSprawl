@@ -105,9 +105,11 @@ int32_t HelperSlotTable::slot_of(int64_t layer, int64_t expert) const {
 
 int32_t HelperSlotTable::admit(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return -1;
+    const size_t idx = (size_t) (layer * n_expert_ + expert);
+    if (residency_[idx] >= 0) return -1;
     if (next_free_ >= (int64_t) bytes_.size()) return -1;
     const int32_t slot = (int32_t) next_free_++;
-    residency_[(size_t) (layer * n_expert_ + expert)] = slot;
+    residency_[idx] = slot;
     present_[(size_t) layer] = 1;
     return slot;
 }
