@@ -719,6 +719,12 @@ def btrace(*a):
 
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
+# Inkling 2 Mini chat boundary tokens (Strata-data/models/inkling2/tokenizer/{vocab,token_type}.json, type=3).
+# Stop IDs: the engine stops at these; the server adds them as a safety net.
+INKLING2_STOP_IDS = {199999, 200006, 200010}  # <|endoftext|>, <|content_model_end_sampling|>, <|end_message|>
+# Boundary IDs: structural wrappers the model emits.  Stripped from client-visible text.
+INKLING2_BOUNDARY_IDS = set(range(199999, 200011)) | {200024, 200028}  # <|begin_of_text|>...<|content_xml|>
+
 
 def done_fields(line) -> dict:
     """A `DONE` line's fields as a dict, without recording them (the idle prefill reads its own DONE; `_parse_done`
@@ -3087,7 +3093,7 @@ class Service:
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.tool_call_recovery = False                   # opt-in: tool calls in forms next to the template's
         self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
-                            tokenizer.encode("<|endoftext|>", parse_special=True))
+                            tokenizer.encode("<|endoftext|>", parse_special=True)) | INKLING2_STOP_IDS
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -4389,6 +4395,8 @@ class Service:
                                     continue
                                 n += 1
                                 held.append(t)
+                                if t in INKLING2_BOUNDARY_IDS and t not in INKLING2_STOP_IDS:
+                                    continue  # strip structural wrappers from client-visible text
                                 if trace is not None and trace["first_token_s"] is None:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)

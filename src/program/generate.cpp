@@ -117,6 +117,7 @@
 #include <optional>
 #include <future>
 #include <new>
+#include <random>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -1964,9 +1965,145 @@ static bool inkling2_argmax(const float* row, int64_t vocab, int32_t& out_id, st
     return true;
 }
 
+// Inkling 2 Mini chat boundary tokens (Strata-data/models/inkling2/tokenizer/{vocab,token_type}.json, type=3).
+// The service stops at <|end_message|> and <|content_model_end_sampling|> and strips all structural
+// wrappers from client-visible text so clients see the answer without markup.
+static constexpr int32_t kInkling2EndMessage   = 200010;  // <|end_message|>
+static constexpr int32_t kInkling2EndSampling  = 200006;  // <|content_model_end_sampling|>
+static constexpr int32_t kInkling2EosText      = 199999;  // <|endoftext|>
+
+static bool inkling2_is_stop_token(int32_t id) {
+    return id == kInkling2EndMessage || id == kInkling2EndSampling || id == kInkling2EosText;
+}
+
+static bool inkling2_is_boundary_token(int32_t id) {
+    // All structural tokens that should be stripped from client-visible text.
+    return (id >= 199999 && id <= 200010) || id == 200024 || id == 200028;
+}
+
+// CPU-side sampler for inkling2_serve.  Applies temperature, top-k, top-p, and min-p
+// filtering to a logit row, with a deterministic seeded RNG.  Greedy (argmax) when
+// temperature <= 0 or no sampling keys are present.
+struct Inkling2Sampler {
+    float temperature = 0.0f;  // 0 = greedy (argmax)
+    int top_k = 0;             // 0 or <1 = off (keep all candidates)
+    float top_p = 1.0f;        // 1.0 = off
+    float min_p = 0.0f;        // 0.0 = off
+    std::mt19937_64 rng;
+    bool has_seed = false;
+
+    void configure(float temp, int tk, float tp, float mp, uint64_t seed_val, bool seeded) {
+        temperature = temp;
+        top_k = tk;
+        top_p = tp;
+        min_p = mp;
+        has_seed = seeded;
+        if (has_seed) rng.seed(seed_val);
+    }
+
+    bool is_greedy() const {
+        return temperature <= 0.0f;
+    }
+
+    // Sample one token from a vocab-sized logit row.  Returns false on non-finite logits.
+    bool sample(const float* row, int64_t vocab, int32_t& out_id, std::string& err) {
+        if (is_greedy()) return inkling2_argmax(row, vocab, out_id, err);
+
+        float max_logit = -std::numeric_limits<float>::infinity();
+        for (int64_t i = 0; i < vocab; ++i) {
+            if (!std::isfinite(row[i])) {
+                err = "inkling2: non-finite logit at index " + std::to_string(i);
+                return false;
+            }
+            if (row[i] > max_logit) max_logit = row[i];
+        }
+
+        const float inv_temp = (temperature > 0.0f) ? (1.0f / temperature) : 0.0f;
+        std::vector<std::pair<float, int32_t>> candidates;
+        candidates.reserve((size_t) vocab);
+        for (int64_t i = 0; i < vocab; ++i) {
+            candidates.emplace_back((row[i] - max_logit) * inv_temp, (int32_t) i);
+        }
+
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        if (top_k >= 1 && top_k < (int) candidates.size()) {
+            candidates.resize((size_t) top_k);
+        }
+
+        std::vector<float> probs(candidates.size());
+        float sum_exp = 0.0f;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            probs[i] = std::exp(candidates[i].first);
+            sum_exp += probs[i];
+        }
+        if (sum_exp <= 0.0f) {
+            out_id = candidates[0].second;
+            return true;
+        }
+        const float inv_sum = 1.0f / sum_exp;
+        for (auto& p : probs) p *= inv_sum;
+
+        // Min-p filtering: drop candidates whose probability < min_p * max_probability.
+        if (min_p > 0.0f && !probs.empty()) {
+            float max_prob = probs[0];
+            float threshold = min_p * max_prob;
+            size_t kept = 0;
+            for (size_t i = 0; i < probs.size(); ++i) {
+                if (probs[i] >= threshold) ++kept;
+            }
+            if (kept > 0 && kept < probs.size()) {
+                candidates.resize(kept);
+                probs.resize(kept);
+                float new_sum = 0.0f;
+                for (auto& p : probs) new_sum += p;
+                if (new_sum > 0.0f) {
+                    float inv_new = 1.0f / new_sum;
+                    for (auto& p : probs) p *= inv_new;
+                }
+            }
+        }
+
+        // Top-p (nucleus) filtering: keep the smallest set whose cumulative probability >= top_p.
+        if (top_p < 1.0f && top_p > 0.0f && probs.size() > 1) {
+            float cumsum = 0.0f;
+            size_t cutoff = probs.size();
+            for (size_t i = 0; i < probs.size(); ++i) {
+                cumsum += probs[i];
+                if (cumsum >= top_p) { cutoff = i + 1; break; }
+            }
+            if (cutoff < probs.size()) {
+                candidates.resize(cutoff);
+                probs.resize(cutoff);
+                float new_sum = 0.0f;
+                for (auto& p : probs) new_sum += p;
+                if (new_sum > 0.0f) {
+                    float inv_new = 1.0f / new_sum;
+                    for (auto& p : probs) p *= inv_new;
+                }
+            }
+        }
+
+        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+        float r = dist(rng);
+        float cumsum = 0.0f;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            cumsum += probs[i];
+            if (r < cumsum) {
+                out_id = candidates[i].second;
+                return true;
+            }
+        }
+        out_id = candidates.back().second;
+        return true;
+    }
+};
+
 static void inkling2_serve(const Options& o, strata::core::InklingSession& session) {
     // serve/server.py's line protocol: READY at startup, then one GEN line per request, T <id> per token and
-    // DONE at the end. Sampling keys are accepted and ignored: this first service slice decodes greedily.
+    // DONE at the end.  Sampling keys (temperature=, top_k=, top_p=, min_p=, seed=) are parsed and applied;
+    // absent keys keep the greedy (argmax) default.
     std::printf("INFO engine=inkling2\nINFO context=%lld\nREADY %lld\n", (long long) o.max_context,
                 (long long) o.max_context);
     std::fflush(stdout);
@@ -2001,6 +2138,25 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
                 continue;
             }
         }
+        // Parse sampling keys (temperature=, top_k=, top_p=, min_p=, seed=).
+        float req_temperature = 0.0f, req_top_p = 1.0f, req_min_p = 0.0f;
+        int req_top_k = 0;
+        unsigned long long req_seed = 0;
+        bool has_seed = false;
+        for (size_t i = 2; i < f.size(); ++i) {
+            const size_t eq = f[i].find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = f[i].substr(0, eq);
+            const char* val = f[i].c_str() + eq + 1;
+            if (key == "temperature") req_temperature = std::strtof(val, nullptr);
+            else if (key == "top_p") req_top_p = std::strtof(val, nullptr);
+            else if (key == "top_k") req_top_k = std::atoi(val);
+            else if (key == "min_p") req_min_p = std::strtof(val, nullptr);
+            else if (key == "seed") { req_seed = std::strtoull(val, nullptr, 10); has_seed = true; }
+        }
+        Inkling2Sampler sampler;
+        sampler.configure(req_temperature, req_top_k, req_top_p, req_min_p,
+                          (uint64_t) req_seed, has_seed);
         std::vector<int32_t> ids;
         bool bad_ids = false;
         for (size_t i = 2; i < f.size() && !bad_ids; ++i) {
@@ -2054,32 +2210,36 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
                 ok = false;
                 err = "inkling2: missing prompt logits";
             } else {
-                ok = inkling2_argmax(logits.data() + logits.size() - vocab, vocab, next, err);
+                ok = sampler.sample(logits.data() + logits.size() - vocab, vocab, next, err);
             }
         }
         int emitted = 0;
+        std::string finish_reason = "length";
         const auto t_dec0 = Clock::now();
         while (ok && emitted < max_new) {
             std::printf("T %d\n", next);
             std::fflush(stdout);
             ++emitted;
+            if (inkling2_is_stop_token(next)) {
+                finish_reason = "stop";
+                break;
+            }
             if (emitted >= max_new) break;
             if (!session.forward_tokens(&next, 1, pos, logits, err)) {
                 ok = false;
                 break;
             }
             ++pos;
-            ok = inkling2_argmax(logits.data(), vocab, next, err);
+            ok = sampler.sample(logits.data(), vocab, next, err);
         }
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
         if (!ok) {
-            // serve/server.py treats ERR as terminal for the request (no DONE follows).
             std::printf("ERR %s\n", err.c_str());
             std::fflush(stdout);
             continue;
         }
-        // serve/server.py's done_fields() reads positional fields: generated prompt_tokens prompt_ms decode_ms finish.
-        std::printf("DONE %d %zu %.2f %.2f stop\n", emitted, ids.size(), prompt_ms, decode_ms);
+        std::printf("DONE %d %zu %.2f %.2f %s\n", emitted, ids.size(), prompt_ms, decode_ms,
+                    finish_reason.c_str());
         std::fflush(stdout);
     }
 }
