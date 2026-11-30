@@ -279,16 +279,20 @@ class NoLeakedSampler(unittest.TestCase):
         import threading
         import time
         tok = ByteTokenizer()
-        before = sum(1 for t in threading.enumerate() if t.name.endswith("(_loop)"))
+        # Other suites in the same run may still have a sampler thread winding down. Track THIS server's thread
+        # object instead of counting every "_loop" thread in the process.
+        loops = lambda: {t for t in threading.enumerate() if t.name.endswith("(_loop)")}  # noqa: E731
+        before = loops()
         httpd = serve(Service(MockEngine(tok, ANSWER, max_context=16384), tok, TEMPLATE), port=0)
-        self.assertEqual(sum(1 for t in threading.enumerate() if t.name.endswith("(_loop)")), before + 1)
+        new = loops() - before
+        self.assertEqual(len(new), 1)
         httpd.shutdown()
         httpd.server_close()
         for _ in range(50):
-            if sum(1 for t in threading.enumerate() if t.name.endswith("(_loop)")) == before:
+            if not new & loops():
                 break
             time.sleep(0.1)
-        self.assertEqual(sum(1 for t in threading.enumerate() if t.name.endswith("(_loop)")), before)
+        self.assertFalse(new & loops())
 
 
 # ------------------------------------------------------------------------------------------------ over HTTP

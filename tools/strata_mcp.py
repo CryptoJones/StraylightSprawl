@@ -66,6 +66,17 @@ FALLBACK_MODELS = {
                            "less than ~80 GB of RAM part of its experts are read from the SSD",
                   "download_gb": 93.7, "ram_gb": 48, "arena_gb": 59.5, "families": ("unsloth",), "budget": True,
                   "vision": True},
+    "I2-IQ1_S": {"about": "Inkling 2 Mini's smallest (~8 GB) - fits a 12 GB card", "download_gb": 7.8,
+                 "ram_gb": 16, "arena_gb": 7.8, "families": ("inkling2",)},
+    "I2-Q2_K_XL": {"about": "Inkling 2 Mini, ~9 GB - a good fit for a 12-16 GB card", "download_gb": 9.1,
+                   "ram_gb": 16, "arena_gb": 9.1, "families": ("inkling2",)},
+    "I2-Q3_K_XL": {"about": "Inkling 2 Mini, ~14 GB - for a 16 GB card", "download_gb": 13.6,
+                   "ram_gb": 24, "arena_gb": 13.6, "families": ("inkling2",)},
+    "I2-Q4_K_XL": {"about": "Inkling 2 Mini's recommended quant, ~18 GB - for a 24 GB card (98% of top tokens "
+                            "agree with full precision, by Unsloth's test)", "download_gb": 17.6,
+                   "ram_gb": 32, "arena_gb": 17.6, "families": ("inkling2",)},
+    "I2-Q8_K_XL": {"about": "Inkling 2 Mini, ~23 GB - full precision, needs a 32 GB card", "download_gb": 22.9,
+                   "ram_gb": 48, "arena_gb": 22.9, "families": ("inkling2",)},
 }
 FALLBACK_FAMILIES = {
     "qwen": {"title": "Qwen3.8-Flash-Next", "about": "the original model", "tag": ""},
@@ -77,6 +88,8 @@ FALLBACK_FAMILIES = {
                                                                   "of RAM part of its experts are read from the SSD "
                                                                   "(UD-Q4_K_XL, 111 GB: experimental)",
                 "tag": "unsloth-", "vision": False},
+    "inkling2": {"title": "Inkling 2 Mini", "about": "a multimodal thinking MoE with looped layers - served by "
+                                                    "llama-server, not the Strata engine", "tag": "i2-"},
 }
 FALLBACK_CONTEXTS = [8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288]
 BENCH_PROMPT = ("Write a short story (about 300 words) about a lighthouse keeper who finds a message in a bottle. "
@@ -420,10 +433,17 @@ class Strata:
         return self._setup
 
     def tables(self):
+        """The models this MCP server can install AND drive through serve/server.py.  Inkling 2 Mini is in
+        setup.py's tables (they are kept in sync below) but it runs llama-server directly, with no MCP tools,
+        so it is not offered here."""
         s = self.setup_module()
         if s is not None:
-            return s.MODELS, s.FAMILIES, list(s.CONTEXTS), "setup.py"
-        return FALLBACK_MODELS, FALLBACK_FAMILIES, FALLBACK_CONTEXTS, "built-in table (setup.py not importable)"
+            models = {m: d for m, d in s.MODELS.items() if "inkling2" not in d.get("families", ())}
+            families = {f: d for f, d in s.FAMILIES.items() if not d.get("server")}
+            return models, families, list(s.CONTEXTS), "setup.py"
+        models = {m: d for m, d in FALLBACK_MODELS.items() if "inkling2" not in d.get("families", ())}
+        families = {f: d for f, d in FALLBACK_FAMILIES.items() if f != "inkling2"}
+        return models, families, FALLBACK_CONTEXTS, "built-in table (setup.py not importable)"
 
     @staticmethod
     def sizes_of(models, family) -> list:

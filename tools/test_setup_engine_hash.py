@@ -294,16 +294,28 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        (Path(self.tmp.name) / "engine").mkdir(parents=True, exist_ok=True)
+        root = Path(self.tmp.name)
+        (root / "engine").mkdir(parents=True, exist_ok=True)
+        # A locally built engine/ in the checkout makes get_prebuilt return before it reaches the verification
+        # under test. Give these tests their own empty folder; source_version reads ROOT/CMakeLists.txt, so pin it.
+        for p in (mock.patch.object(setup, "ROOT", root),
+                  mock.patch.object(setup, "source_version", return_value="0.1.42")):
+            p.start()
+            self.addCleanup(p.stop)
 
     def fake_download(self, url, dst, what=None):
         with zipfile.ZipFile(dst, "w") as z:
             z.writestr("BUILD.json", json.dumps({"version": "0.1.40", "archs": [89]}))
             z.writestr(setup.EXE, b"engine")
 
+    def head_ok(self, *a, **k):
+        """get_prebuilt probes the release with a HEAD before it downloads; this suite is about the digest, not
+        about whether upstream still publishes that asset (it does not, so the real probe would 404 offline)."""
+        return io.BytesIO(b"")
+
     def get_prebuilt(self, updating, digest):
         out = io.StringIO()
-        with contextlib_redirect(out),                 mock.patch.object(setup, "download", self.fake_download),                 mock.patch.object(setup, "engine_digest", return_value=digest):
+        with contextlib_redirect(out),                 mock.patch.object(setup, "download", self.fake_download),                 mock.patch.object(setup, "engine_digest", return_value=digest),                 mock.patch.object(setup.urllib.request, "urlopen", self.head_ok):
             return setup.get_prebuilt(setup.PREBUILT_URL, {"arch": 89}, "gpu", updating=updating), out
 
     def test_updating_keeps_the_installed_engine_instead_of_stopping(self):
@@ -323,7 +335,7 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
         self.assertIsNone(eng, "a refusal must not escape get_prebuilt as SystemExit")
 
     def test_a_first_install_stops_because_there_is_nothing_to_fall_back_to(self):
-        with mock.patch.object(setup, "download", self.fake_download),                 mock.patch.object(setup, "engine_digest", return_value=(999, "f" * 64)):
+        with mock.patch.object(setup, "download", self.fake_download),                 mock.patch.object(setup, "engine_digest", return_value=(999, "f" * 64)),                 mock.patch.object(setup.urllib.request, "urlopen", self.head_ok):
             with self.assertRaises(SystemExit):
                 setup.get_prebuilt(setup.PREBUILT_URL, {"arch": 89}, "gpu")
 
