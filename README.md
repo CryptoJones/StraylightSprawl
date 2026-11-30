@@ -15,9 +15,10 @@ It's built on [Strata](https://github.com/Niko1221/Strata) by way of [Strata-V10
 The binary and CMake project are still named `strata`.
 
 **Inkling 2 Mini** now has a native dual-GPU path: CUDA0 runs dense/attention/loop work and a HIP helper
-on the AMD card runs its NVFP4 experts. The installer offers it in its menu (`--family inkling2`, size
+on the AMD card runs the routed experts. The installer offers it in its menu (`--family inkling2`, size
 `I2-Q4_K_XL`); it serves through `serve/server.py --engine strata` on port 8082 by default. Text-only,
-greedy decode, needs both NVIDIA and AMD cards; see [Inkling 2 Mini](docs/INKLING2.md).
+with greedy default or sampled decode, batched prefill and an opt-in CUDA0 expert cache; needs both NVIDIA
+and AMD cards for the fast path. See [Inkling 2 Mini](docs/INKLING2.md).
 
 ## Where the name comes from
 

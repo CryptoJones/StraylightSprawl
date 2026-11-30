@@ -79,8 +79,9 @@ By the PC's RAM (ask the user whether they mainly want it for code - then the Co
 `qwen`. With `--yes` and no `--model`, setup picks the recommended size for the RAM itself. More: [MODELS.md](MODELS.md).
 
 `--family inkling2` is a different model (Inkling 2 Mini) on the native Strata engine with a HIP helper library
-on an AMD card for the routed experts.  Size `I2-Q4_K_XL` (17.6 GB), text-only, greedy decode, served on port 8082
-(default).  Needs an NVIDIA card (dense weights) AND an AMD card (HIP helper for experts).  See [INKLING2.md](INKLING2.md).
+on an AMD card for the routed experts.  Size `I2-Q4_K_XL` (17.6 GB), text-only, greedy by default with optional
+sampling, batched prefill, served on port 8082 (default).  Needs an NVIDIA card (dense weights) AND an AMD card
+(HIP helper for experts) for the fast path.  See [INKLING2.md](INKLING2.md).
 
 ## 4. Run setup without questions
 
