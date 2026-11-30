@@ -52,6 +52,39 @@ float ue4m3_to_fp32(uint8_t x) {
     return raw * 0.5f;
 }
 
+float fp16_to_fp32_bits(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) bits = sign;
+        else {
+            float m = (float) mant;
+            int e = -14;
+            while (m < 1024.0f) { m *= 2.0f; --e; }
+            bits = sign | ((uint32_t) (e + 127) << 23) | ((uint32_t) (m - 1024.0f) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof out);
+    return out;
+}
+
+void dequant_q8_0_row(const uint8_t* p, int64_t cols, float* out) {
+    for (int64_t b = 0; b < cols / 32; ++b) {
+        const uint8_t* blk = p + b * 34;
+        const uint16_t bits = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        const float d = fp16_to_fp32_bits(bits);
+        const int8_t* q = reinterpret_cast<const int8_t*>(blk + 2);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = (float) q[j] * d;
+    }
+}
+
 void dequant_nvfp4_row(const uint8_t* p, int64_t cols, float* out) {
     static constexpr int8_t kFp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const int64_t n_blk = cols / 64;
@@ -154,11 +187,12 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
     std::fill(d->h_out.begin(), d->h_out.begin() + (size_t) (L->n_entries * H), 0.0f);
 
     if (H % 64 != 0 || FF % 64 != 0) return fail(err, cap, "mock helper: NVFP4 dims must be divisible by 64");
-    const size_t gu_row = (size_t) (H / 64) * 36;
-    const size_t dn_row = (size_t) (FF / 64) * 36;
+    const bool q8 = L->gu_type == 8 && L->d_type == 8;
+    const size_t gu_row = q8 ? (size_t) (H / 32) * 34 : (size_t) (H / 64) * 36;
+    const size_t dn_row = q8 ? (size_t) (FF / 32) * 34 : (size_t) (FF / 64) * 36;
     const size_t gu_bytes = (size_t) (2 * FF) * gu_row;
     const size_t dn_bytes = (size_t) H * dn_row;
-    const size_t expected_slot_bytes = gu_bytes + dn_bytes + 2 * sizeof(float);
+    const size_t expected_slot_bytes = gu_bytes + dn_bytes + (q8 ? 0 : 2 * sizeof(float));
 
     std::vector<float> w_row((size_t) std::max(H, FF));
     std::vector<float> h_hidden((size_t) FF);
@@ -167,13 +201,16 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
         const int32_t slot = L->slot[g];
         if (slot < 0 || (size_t) slot >= d->slots.size() ||
             d->slots[(size_t) slot].size() < expected_slot_bytes) {
-            return fail(err, cap, "mock helper: bad slot or missing companion scale trailer");
+            return fail(err, cap, "mock helper: bad slot or missing companion scale trailer (slot=" +
+                        std::to_string(slot) + " have=" + std::to_string(d->slots[(size_t) slot].size()) +
+                        " need=" + std::to_string(expected_slot_bytes) + " q8=" + (q8 ? "1" : "0") +
+                        " gu=" + std::to_string(L->gu_type) + " d=" + std::to_string(L->d_type) + ")");
         }
         const uint8_t* sptr = d->slots[(size_t) slot].data();
         const uint8_t* gu_ptr = sptr;
         const uint8_t* dn_ptr = sptr + gu_bytes;
         float scales[2] = {1.0f, 1.0f};
-        std::memcpy(scales, sptr + gu_bytes + dn_bytes, sizeof scales);
+        if (!q8) std::memcpy(scales, sptr + gu_bytes + dn_bytes, sizeof scales);
         const float gs = scales[0];
         const float ds = scales[1];
 
@@ -191,13 +228,14 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
                 continue;
             }
 
+            auto dequant_row = q8 ? dequant_q8_0_row : dequant_nvfp4_row;
             for (int64_t f = 0; f < FF; ++f) {
-                dequant_nvfp4_row(gu_ptr + (size_t) f * gu_row, H, w_row.data());
+                dequant_row(gu_ptr + (size_t) f * gu_row, H, w_row.data());
                 double dg = 0.0;
                 for (int64_t c = 0; c < H; ++c) dg += (double) xt[c] * (double) w_row[(size_t) c];
                 const float gf = (float) dg * gs;
 
-                dequant_nvfp4_row(gu_ptr + (size_t) (FF + f) * gu_row, H, w_row.data());
+                dequant_row(gu_ptr + (size_t) (FF + f) * gu_row, H, w_row.data());
                 double du = 0.0;
                 for (int64_t c = 0; c < H; ++c) du += (double) xt[c] * (double) w_row[(size_t) c];
                 const float uf = (float) du * gs;
@@ -206,7 +244,7 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
                 h_hidden[(size_t) f] = (4.0f * std::tanh(gf / 4.0f) * sig) * (25.0f * std::tanh(uf / 25.0f));
             }
             for (int64_t o = 0; o < H; ++o) {
-                dequant_nvfp4_row(dn_ptr + (size_t) o * dn_row, FF, w_row.data());
+                dequant_row(dn_ptr + (size_t) o * dn_row, FF, w_row.data());
                 double dd = 0.0;
                 for (int64_t f = 0; f < FF; ++f) dd += (double) h_hidden[(size_t) f] * (double) w_row[(size_t) f];
                 yt[o] = (float) dd * ds;

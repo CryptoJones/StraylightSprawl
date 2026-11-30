@@ -823,7 +823,10 @@ int main() {
             if (helper_cfg != nullptr) {
                 require(session.foreign_experts() != nullptr, "expected active ForeignExperts helper");
                 require(session.moe_helper_evals() > 0, "expected helper worker evaluations > 0");
-                require(session.moe_cpu_fallback_evals() > 0, "expected CPU fallback evaluations for Q8_0/misses");
+                if (helper_cfg->max_slots == 0)
+                    require(session.moe_cpu_fallback_evals() == 0, "expected no CPU fallback: helper owns all experts");
+                else
+                    require(session.moe_cpu_fallback_evals() > 0, "expected CPU fallback for helper misses");
             } else {
                 require(session.foreign_experts() == nullptr && session.moe_helper_evals() == 0 &&
                             session.moe_cpu_fallback_evals() > 0,
@@ -888,15 +891,17 @@ int main() {
             std::vector<float> det_logits;
             require(det_sess.forward_tokens(tokens.data(), 2, 0, det_logits, herr), herr);
             assert_all_finite(det_logits, (size_t) (2 * kVocabUnpad), "q8_helper_deterministic_finite");
-            require(det_sess.moe_helper_evals() > 0 && det_sess.moe_cpu_fallback_evals() > 0,
-                    "expected mixed helper + Q8_0 fallback eval counts");
+            // With Q8_0 support in the helper, all blocks (0-23) should be handled by the helper.
+            // No CPU fallback should occur for Q8_0 blocks anymore.
+            require(det_sess.moe_helper_evals() > 0 && det_sess.moe_cpu_fallback_evals() == 0,
+                    "expected all helper evals with zero CPU fallback (Q8_0 now supported)");
             double max_diff_from_cpu = 0.0;
             for (size_t i = 0; i < det_logits.size(); ++i) {
                 max_diff_from_cpu = std::max(max_diff_from_cpu, std::fabs((double) det_logits[i] - q8_no_helper_seq[i]));
             }
             require(max_diff_from_cpu > 1e-3, "deterministic mock helper outputs did not affect session logits");
-            std::printf("  ok %-34s helper_evals=%lld diff_vs_no_helper=%.3e\n", "q8_helper_consumed",
-                        (long long) det_sess.moe_helper_evals(), max_diff_from_cpu);
+            std::printf("  ok %-34s helper_evals=%lld cpu_fallback_evals=%lld diff_vs_no_helper=%.3e\n", "q8_helper_consumed",
+                        (long long) det_sess.moe_helper_evals(), (long long) det_sess.moe_cpu_fallback_evals(), max_diff_from_cpu);
         }
 
         // S6 minimal engine CLI checks via strata binary.

@@ -704,15 +704,46 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
     }
 
     if (helper != nullptr && helper->library != nullptr) {
-        size_t nv_gu_row = 0, nv_dn_row = 0;
-        if (!row_byte_size(kTypeNVFP4, g.n_embd, nv_gu_row, err) ||
-            !row_byte_size(kTypeNVFP4, g.n_ff, nv_dn_row, err)) {
-            close();
-            return false;
+        // Helper lambda to compute expert blob size for a given tensor type
+        auto expert_blob_bytes = [&](uint32_t type, bool is_gate_up) -> int64_t {
+            size_t row_bytes = 0;
+            // gate_up is [n_embd rows, 2*n_ff cols], down is [n_ff rows, n_embd cols].
+            const int64_t cols = is_gate_up ? (2 * g.n_ff) : g.n_embd;
+            const int64_t rows = is_gate_up ? g.n_embd : g.n_ff;
+            if (!row_byte_size(type, cols, row_bytes, err)) return -1;
+            return (int64_t) row_bytes * rows;
+        };
+
+        // Compute per-block slot sizes based on actual tensor types
+        std::vector<int64_t> block_slot_bytes((size_t) g.n_phys, 0);
+        std::vector<size_t> block_gu_bytes((size_t) g.n_phys, 0);
+        std::vector<size_t> block_dn_bytes((size_t) g.n_phys, 0);
+
+        for (int64_t b = 0; b < g.n_phys; ++b) {
+            const PhysBlockWeights& pb = blocks_[(size_t) b];
+            const uint32_t gu_type = pb.ffn_gate_up_exps->type;
+            const uint32_t dn_type = pb.ffn_down_exps->type;
+
+            // Only accept NVFP4 and Q8_0 types
+            if ((gu_type != kTypeNVFP4 && gu_type != kTypeQ8_0) ||
+                (dn_type != kTypeNVFP4 && dn_type != kTypeQ8_0)) {
+                continue;
+            }
+
+            const int64_t gu_bytes = expert_blob_bytes(gu_type, true);
+            const int64_t dn_bytes = expert_blob_bytes(dn_type, false);
+            if (gu_bytes < 0 || dn_bytes < 0) {
+                close();
+                return false;
+            }
+
+            block_gu_bytes[(size_t) b] = (size_t) gu_bytes;
+            block_dn_bytes[(size_t) b] = (size_t) dn_bytes;
+
+            // NVFP4 needs 2 extra floats for scales; Q8_0 has no companion scales
+            const int64_t scales_bytes = (gu_type == kTypeNVFP4) ? (2 * sizeof(float)) : 0;
+            block_slot_bytes[(size_t) b] = gu_bytes + dn_bytes + scales_bytes;
         }
-        const size_t nv_gu_bytes = (size_t) (2 * g.n_ff) * nv_gu_row;
-        const size_t nv_dn_bytes = (size_t) g.n_embd * nv_dn_row;
-        const int64_t nv_slot_bytes = (int64_t) (nv_gu_bytes + nv_dn_bytes + 2 * sizeof(float));
 
         double free_gib = 0.0;
         if (!ForeignExperts::preflight(*helper->library, helper->device, free_gib, err)) {
@@ -720,7 +751,6 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
             return false;
         }
         const uint64_t free_bytes = (uint64_t) (free_gib * 1073741824.0);
-        const uint64_t aligned_slot = ((uint64_t) nv_slot_bytes + 255u) / 256u * 256u;
 
         std::vector<ForeignExperts::CustomSlotSpec> slot_specs;
         ForeignExperts::CustomLayout cl;
@@ -738,16 +768,19 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
             const PhysBlockWeights& pb = blocks_[(size_t) b];
             cl.gu_types[(size_t) b] = (int32_t) pb.ffn_gate_up_exps->type;
             cl.d_types[(size_t) b] = (int32_t) pb.ffn_down_exps->type;
-            if (pb.ffn_gate_up_exps->type != kTypeNVFP4 || pb.ffn_down_exps->type != kTypeNVFP4) continue;
+
+            if (block_slot_bytes[(size_t) b] == 0) continue;  // Unsupported type
+
+            const uint64_t aligned_slot = ((uint64_t) block_slot_bytes[(size_t) b] + 255u) / 256u * 256u;
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 if (capped && (int64_t) slot_specs.size() >= helper->max_slots) break;
                 if (!capped && planned_bytes + aligned_slot + (512ull << 20) > free_bytes) break;
-                slot_specs.push_back(ForeignExperts::CustomSlotSpec{(int32_t) b, (int32_t) e, nv_slot_bytes});
+                slot_specs.push_back(ForeignExperts::CustomSlotSpec{(int32_t) b, (int32_t) e, block_slot_bytes[(size_t) b]});
                 planned_bytes += aligned_slot;
             }
         }
         if (slot_specs.empty()) {
-            err = "inkling_session: helper worker configured, but zero NVFP4 experts fit or exist";
+            err = "inkling_session: helper worker configured, but zero NVFP4/Q8_0 experts fit or exist";
             close();
             return false;
         }
@@ -758,19 +791,28 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
                 return false;
             }
             const PhysBlockWeights& pb = blocks_[(size_t) layer];
-            const uint8_t* gu_ptr = gguf_->tensor_data(*pb.ffn_gate_up_exps) + (size_t) expert * nv_gu_bytes;
-            const uint8_t* dn_ptr = gguf_->tensor_data(*pb.ffn_down_exps) + (size_t) expert * nv_dn_bytes;
-            const float* gs_arr = pb.ffn_gate_up_exps_scale
-                                      ? reinterpret_cast<const float*>(gguf_->tensor_data(*pb.ffn_gate_up_exps_scale))
-                                      : nullptr;
-            const float* ds_arr = pb.ffn_down_exps_scale
-                                      ? reinterpret_cast<const float*>(gguf_->tensor_data(*pb.ffn_down_exps_scale))
-                                      : nullptr;
-            const float scales[2] = {gs_arr ? gs_arr[expert] : 1.0f, ds_arr ? ds_arr[expert] : 1.0f};
-            dst.resize((size_t) nv_slot_bytes);
-            std::memcpy(dst.data(), gu_ptr, nv_gu_bytes);
-            std::memcpy(dst.data() + nv_gu_bytes, dn_ptr, nv_dn_bytes);
-            std::memcpy(dst.data() + nv_gu_bytes + nv_dn_bytes, scales, sizeof scales);
+            const uint32_t gu_type = pb.ffn_gate_up_exps->type;
+            const size_t gu_bytes = block_gu_bytes[(size_t) layer];
+            const size_t dn_bytes = block_dn_bytes[(size_t) layer];
+
+            const uint8_t* gu_ptr = gguf_->tensor_data(*pb.ffn_gate_up_exps) + (size_t) expert * gu_bytes;
+            const uint8_t* dn_ptr = gguf_->tensor_data(*pb.ffn_down_exps) + (size_t) expert * dn_bytes;
+
+            dst.resize((size_t) block_slot_bytes[(size_t) layer]);
+            std::memcpy(dst.data(), gu_ptr, gu_bytes);
+            std::memcpy(dst.data() + gu_bytes, dn_ptr, dn_bytes);
+
+            // NVFP4 needs companion scales; Q8_0 does not
+            if (gu_type == kTypeNVFP4) {
+                const float* gs_arr = pb.ffn_gate_up_exps_scale
+                                          ? reinterpret_cast<const float*>(gguf_->tensor_data(*pb.ffn_gate_up_exps_scale))
+                                          : nullptr;
+                const float* ds_arr = pb.ffn_down_exps_scale
+                                          ? reinterpret_cast<const float*>(gguf_->tensor_data(*pb.ffn_down_exps_scale))
+                                          : nullptr;
+                const float scales[2] = {gs_arr ? gs_arr[expert] : 1.0f, ds_arr ? ds_arr[expert] : 1.0f};
+                std::memcpy(dst.data() + gu_bytes + dn_bytes, scales, sizeof scales);
+            }
             return true;
         };
 

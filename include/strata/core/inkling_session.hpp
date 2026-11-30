@@ -5,7 +5,7 @@
 // pinned llama.cpp src/models/inkling2.cpp / inkling2-loop.cpp.
 //
 // Scope for S5/S6: single-token / small-batch (`1 <= n_tokens <= 8`) CUDA0 decode with optional
-// `ForeignExperts` helper offload (`NVFP4 + SITU + companion .scale`) and host-mmap MoE fallback.
+// `ForeignExperts` helper offload (`NVFP4 + SITU + companion .scale` or `Q8_0`) and host-mmap MoE fallback.
 #pragma once
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -32,11 +32,11 @@ struct InklingVisit {
     bool is_swa = true;
 };
 
-/// Optional `ForeignExperts` worker configuration for offloading Inkling NVFP4 MoE experts.
+/// Optional `ForeignExperts` worker configuration for offloading Inkling NVFP4 and Q8_0 MoE experts.
 struct InklingHelperConfig {
     std::shared_ptr<HelperWorkerLibrary> library;
     int device = 0;
-    int max_slots = 0;  ///< <= 0: auto-fit NVFP4 experts leaving >= 512 MiB free on helper device; > 0: explicit cap
+    int max_slots = 0;  ///< <= 0: auto-fit NVFP4/Q8_0 experts leaving >= 512 MiB free on helper device; > 0: explicit cap
     std::string label = "HELPER0";
 };
 
