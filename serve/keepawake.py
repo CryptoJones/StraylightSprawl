@@ -30,6 +30,7 @@ class KeepAwake:
         self._cond = threading.Condition()
         self._closed = False
         self._thread = None
+        self._pending = []      # state changes in order, so a hold shorter than a thread slice is not lost
 
     @classmethod
     def create(cls, enabled: bool, say=print):
@@ -49,23 +50,17 @@ class KeepAwake:
         return ka
 
     def _loop(self):
-        held = False
         while True:
             with self._cond:
-                while not self._closed and (self._count > 0) == held:
+                while not self._pending and not self._closed:
                     self._cond.wait()
-                if self._closed:
+                if not self._pending:
                     break
-                want = self._count > 0
+                state = self._pending.pop(0)
             try:
-                self._call(ES_CONTINUOUS | ES_SYSTEM_REQUIRED if want else ES_CONTINUOUS)
-                held = want
+                self._call(state)
             except Exception:         # noqa: BLE001  never fail a request over this
-                held = want
-        try:
-            self._call(ES_CONTINUOUS)
-        except Exception:             # noqa: BLE001
-            pass
+                pass
 
     def _start(self):
         if self._thread is None:
@@ -76,17 +71,26 @@ class KeepAwake:
         with self._cond:
             if self._closed:
                 return
+            if self._count == 0:      # the first concurrent request starts a hold; the others share it
+                self._pending.append(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
             self._count += 1
             self._start()
             self._cond.notify_all()
 
     def release(self):
         with self._cond:
-            self._count = max(0, self._count - 1)
+            if self._count == 0:
+                return
+            self._count -= 1
+            if self._count == 0:
+                self._pending.append(ES_CONTINUOUS)
             self._cond.notify_all()
 
     def close(self):
         with self._cond:
+            if self._count > 0 or (self._pending and self._pending[-1] != ES_CONTINUOUS):
+                self._pending.append(ES_CONTINUOUS)
+            self._count = 0
             self._closed = True
             self._cond.notify_all()
         t = self._thread

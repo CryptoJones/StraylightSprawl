@@ -162,6 +162,19 @@ class FakeRoot(unittest.TestCase):
         self.strata.health_timeout = 1.0
         self.strata._hardware = lambda: dict(FAKE_HW)
         self.strata.disk_free = lambda p: 1000.0
+        # ports() always includes DEFAULT_PORT, so a REAL server on this machine's 8080 leaked into status:
+        # these tests exercise a temporary folder and must only see ports their own configs/tracked server use.
+        real_ports = self.strata.ports
+
+        def isolated_ports(port=None):
+            ps = real_ports(port)
+            if port is not None:
+                return ps
+            keep = {self.strata.state("server").get("port")}
+            keep |= {self.strata.describe_config(c)["port"] for c in self.strata.configs()}
+            return [p for p in ps if p != M.DEFAULT_PORT or p in keep]
+
+        self.strata.ports = isolated_ports
         self.tools = M.Tools(self.strata)
         self.extra = []
 
