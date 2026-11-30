@@ -18,20 +18,45 @@ namespace fixture {
 
 struct Kv {
     std::string key;
-    uint32_t type = 8;         ///< GGUF value type: 8 string, 2 u16, 4 u32, 5 i32
+    uint32_t type = 8;         ///< GGUF value type: 8 string, 2 u16, 4 u32, 5 i32, 6 f32, 7 bool, 9 array
     std::string s;
     uint64_t u = 0;
+    float f = 0.0f;
+    uint32_t elem_type = 0;    ///< for type == 9 (ARRAY): 5 i32, 7 bool
+    std::vector<uint64_t> arr;
 };
-inline Kv str(const std::string& k, const std::string& v) { return Kv{k, 8, v, 0}; }
-inline Kv u16(const std::string& k, uint64_t v) { return Kv{k, 2, {}, v}; }
-inline Kv i32(const std::string& k, uint64_t v) { return Kv{k, 5, {}, v}; }
-inline Kv u32(const std::string& k, uint64_t v) { return Kv{k, 4, {}, v}; }
+inline Kv str(const std::string& k, const std::string& v) { return Kv{k, 8, v, 0, 0.0f, 0, {}}; }
+inline Kv u16(const std::string& k, uint64_t v) { return Kv{k, 2, {}, v, 0.0f, 0, {}}; }
+inline Kv i32(const std::string& k, uint64_t v) { return Kv{k, 5, {}, v, 0.0f, 0, {}}; }
+inline Kv u32(const std::string& k, uint64_t v) { return Kv{k, 4, {}, v, 0.0f, 0, {}}; }
+inline Kv f32(const std::string& k, float v) { return Kv{k, 6, {}, 0, v, 0, {}}; }
+inline Kv b8(const std::string& k, bool v) { return Kv{k, 7, {}, v ? 1u : 0u, 0.0f, 0, {}}; }
+inline Kv arr_i32(const std::string& k, const std::vector<int32_t>& vs) {
+    Kv kv{k, 9, {}, 0, 0.0f, 5, {}};
+    for (int32_t v : vs) kv.arr.push_back((uint64_t) (uint32_t) v);
+    return kv;
+}
+inline Kv arr_bool(const std::string& k, const std::vector<bool>& vs) {
+    Kv kv{k, 9, {}, 0, 0.0f, 7, {}};
+    for (bool v : vs) kv.arr.push_back(v ? 1u : 0u);
+    return kv;
+}
+
+inline Kv bools(const std::string& k, const std::vector<uint8_t>& v) {
+    Kv kv{k, 9, {}, 0, 0.0f, 7, {}};
+    for (uint8_t byte : v) kv.arr.push_back(byte ? 1u : 0u);
+    return kv;
+}
 
 struct Tensor {
     std::string name;
     std::vector<uint64_t> shape;   ///< GGUF order: dim 0 varies fastest
     uint32_t type = 0;
     uint8_t seed = 1;              ///< payload byte i is (seed * 131 + i * 7 + i / 4093) & 0xff
+    std::vector<float> f32;        ///< when non-empty, replaces the patterned F32 payload
+    Tensor() = default;
+    Tensor(std::string n, std::vector<uint64_t> s, uint32_t t = 0, uint8_t sd = 1, std::vector<float> payload = {})
+        : name(std::move(n)), shape(std::move(s)), type(t), seed(sd), f32(std::move(payload)) {}
 };
 
 inline uint8_t pattern(uint8_t seed, uint64_t i) { return (uint8_t) ((seed * 131u + i * 7u + i / 4093u) & 0xffu); }
@@ -65,6 +90,17 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
         if (k.type == 8) puts(k.s);
         else if (k.type == 2) { const uint16_t v = (uint16_t) k.u; put(&v, 2); }
         else if (k.type == 4 || k.type == 5) { const uint32_t v = (uint32_t) k.u; put(&v, 4); }
+        else if (k.type == 6) { put(&k.f, 4); }
+        else if (k.type == 7) { const uint8_t v = k.u ? 1 : 0; put(&v, 1); }
+        else if (k.type == 9) {
+            put32(k.elem_type);
+            put64(k.arr.size());
+            for (uint64_t el : k.arr) {
+                if (k.elem_type == 5) { const uint32_t v = (uint32_t) el; put(&v, 4); }
+                else if (k.elem_type == 7) { const uint8_t v = el ? 1 : 0; put(&v, 1); }
+                else throw std::runtime_error("fixture: unsupported array element type");
+            }
+        }
         else throw std::runtime_error("fixture: unsupported metadata type");
     }
     Written w;
@@ -89,7 +125,12 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
     b.resize((size_t) w.data_start, 0);
     for (size_t i = 0; i < ts.size(); ++i) {
         b.resize((size_t) (w.data_start + w.offsets[i]), 0);
-        for (uint64_t j = 0; j < bytes[i]; ++j) b.push_back(pattern(ts[i].seed, j));
+        if (!ts[i].f32.empty()) {
+            const auto* p = reinterpret_cast<const uint8_t*>(ts[i].f32.data());
+            b.insert(b.end(), p, p + ts[i].f32.size() * sizeof(float));
+        } else {
+            for (uint64_t j = 0; j < bytes[i]; ++j) b.push_back(pattern(ts[i].seed, j));
+        }
     }
     if (cut > b.size()) cut = b.size();
     b.resize(b.size() - (size_t) cut);

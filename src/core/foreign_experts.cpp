@@ -143,6 +143,10 @@ void ForeignExperts::close() {
     dev_ = nullptr;
     device_ = -1;
     table_.close();
+    native_ = false;
+    n_embd_ = n_ff_ = max_tokens_ = k_ = cap_ = 0;
+    gu_types_.clear();
+    d_types_.clear();
     owned_.clear(); group_of_.clear(); group_id_.clear(); slot_.clear(); start_.clear(); tok_.clear();
     original_row_.clear();
     launched_ = false;
@@ -168,6 +172,11 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
     device_ = device;
     const auto& lay = strata::kernels::cpu::expert_layout();
     native_ = lay.native;
+    n_embd_ = strata::kernels::cpu::H;
+    n_ff_ = strata::kernels::cpu::FF;
+    max_tokens_ = strata::kernels::cpu::MAXT;
+    k_ = 10;
+    cap_ = CAP;
     double free_gib = 0;
     if (!preflight(*lib_, device, free_gib, err)) { close(); return false; }
     const uint64_t free_bytes = (uint64_t) (free_gib * 1073741824.0);
@@ -236,6 +245,122 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
     return true;
 }
 
+bool ForeignExperts::open_custom(
+    std::shared_ptr<HelperWorkerLibrary> lib, int device, const std::string& label, int64_t layers, int64_t experts,
+    const CustomLayout& layout, const std::vector<CustomSlotSpec>& slots,
+    const std::function<bool(int32_t, int32_t, std::vector<uint8_t>&, std::string&)>& build_blob, std::string& err) {
+    close();
+    if (!lib) {
+        err = "helper experts: no worker library";
+        return false;
+    }
+    if (device < 0 || layers <= 0 || experts <= 0 || layout.n_embd <= 0 || layout.n_ff <= 0 ||
+        layout.max_tokens <= 0 || layout.k <= 0 || slots.empty() || !build_blob) {
+        err = label + " experts: invalid custom layout or empty slot list";
+        return false;
+    }
+    lib_ = std::move(lib);
+    label_ = label;
+    device_ = device;
+    const strata_helper_api& api = lib_->api();
+    if (device >= api.device_count()) {
+        err = label_ + " experts: device " + std::to_string(device) + " is not visible";
+        close();
+        return false;
+    }
+    double free_gib = 0.0;
+    if (!preflight(*lib_, device, free_gib, err)) {
+        close();
+        return false;
+    }
+    const uint64_t free_bytes = (uint64_t) (free_gib * 1073741824.0);
+    uint64_t needed = 0;
+    std::vector<int64_t> sizes;
+    sizes.reserve(slots.size());
+    for (const auto& s : slots) {
+        if (s.layer < 0 || s.layer >= layers || s.expert < 0 || s.expert >= experts || s.bytes <= 0) {
+            err = label_ + " experts: out-of-range custom slot spec";
+            close();
+            return false;
+        }
+        sizes.push_back(s.bytes);
+        needed += ((uint64_t) s.bytes + 255u) / 256u * 256u;
+    }
+    if (needed + (512ull << 20) > free_bytes) {
+        err = label_ + " experts: slots leave less than 512 MiB free on helper device";
+        close();
+        return false;
+    }
+
+    native_ = layout.native;
+    n_embd_ = layout.n_embd;
+    n_ff_ = layout.n_ff;
+    max_tokens_ = layout.max_tokens;
+    k_ = layout.k;
+    cap_ = max_tokens_ * k_;
+    gu_types_ = layout.gu_types;
+    d_types_ = layout.d_types;
+    table_.open(layers, experts, sizes);
+
+    strata_helper_open_params params{};
+    params.n_slots = (int64_t) sizes.size();
+    params.slot_bytes = sizes.data();
+    params.max_entries = cap_;
+    params.max_tokens = max_tokens_;
+    params.n_embd = n_embd_;
+    params.n_ff = n_ff_;
+    params.native = native_ ? 1 : 0;
+    if (call_failed(api.open(device, &params, &dev_, errbuf_, sizeof errbuf_), "open", err)) {
+        close();
+        return false;
+    }
+
+    std::vector<uint8_t> stage;
+    std::vector<uint8_t> first_stage;
+    for (size_t idx = 0; idx < slots.size(); ++idx) {
+        const auto& s = slots[idx];
+        const int32_t slot = table_.admit(s.layer, s.expert);
+        if (slot < 0) {
+            err = label_ + " experts: duplicate or full custom slot table";
+            close();
+            return false;
+        }
+        stage.clear();
+        if (!build_blob(s.layer, s.expert, stage, err)) {
+            close();
+            return false;
+        }
+        if ((int64_t) stage.size() != s.bytes) {
+            err = label_ + " experts: custom slot blob size mismatch";
+            close();
+            return false;
+        }
+        if (call_failed(api.fill_slot(dev_, slot, stage.data(), s.bytes, errbuf_, sizeof errbuf_), "fill", err)) {
+            close();
+            return false;
+        }
+        if (idx == 0) first_stage = stage;
+    }
+    const auto& first = slots.front();
+    if (call_failed(api.verify_slot(dev_, table_.slot_of(first.layer, first.expert), first_stage.data(), first.bytes,
+                                    errbuf_, sizeof errbuf_),
+                    "verify", err)) {
+        close();
+        return false;
+    }
+
+    owned_.assign((size_t) cap_, 0);
+    group_of_.assign((size_t) cap_, -1);
+    group_id_.reserve((size_t) cap_);
+    slot_.reserve((size_t) cap_);
+    start_.reserve((size_t) cap_ + 1);
+    tok_.reserve((size_t) cap_);
+    original_row_.reserve((size_t) cap_);
+    computed_ = launched_layers_ = 0;
+    returned_bytes_ = full_row_bytes_ = 0;
+    return true;
+}
+
 double ForeignExperts::gib() const { return dev_ && lib_ ? lib_->api().gib(dev_) : 0.0; }
 
 bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
@@ -246,7 +371,7 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
     launched_ = false;
     reduced_ = false;
     n_tok_ = 0;
-    if (n <= 0 || n > CAP || n_tok > strata::kernels::cpu::MAXT || k != 10 || layer < 0 || layer >= table_.n_layers() ||
+    if (n <= 0 || n > cap_ || n_tok > max_tokens_ || k != k_ || layer < 0 || layer >= table_.n_layers() ||
         dev_ == nullptr) {
         err = label_ + " experts: invalid layer, routing width or window size";
         return false;
@@ -294,9 +419,14 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
     launch.tok = tok_.data();
     launch.n_entries = (int32_t) tok_.size();
     if (native_) {
-        const auto& fmt = strata::kernels::cpu::expert_layout().fmt[(size_t) layer];
-        launch.gu_type = fmt.gu_type;
-        launch.d_type = fmt.d_type;
+        if ((size_t) layer < gu_types_.size() && (size_t) layer < d_types_.size()) {
+            launch.gu_type = gu_types_[(size_t) layer];
+            launch.d_type = d_types_[(size_t) layer];
+        } else {
+            const auto& fmt = strata::kernels::cpu::expert_layout().fmt[(size_t) layer];
+            launch.gu_type = fmt.gu_type;
+            launch.d_type = fmt.d_type;
+        }
     }
     const bool reduce = remote_opt_ && remote_opt_->active() && !shadow_ && supports_reduce();
     const int rc = reduce
@@ -308,9 +438,9 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
     reduced_ = reduce;
     n_tok_ = (int32_t) n_tok;
     ++launched_layers_;
-    const uint64_t compact = (uint64_t) (reduce ? n_tok : (int64_t) tok_.size()) * strata::kernels::cpu::H * sizeof(float);
+    const uint64_t compact = (uint64_t) (reduce ? n_tok : (int64_t) tok_.size()) * (uint64_t) n_embd_ * sizeof(float);
     returned_bytes_ += compact;
-    full_row_bytes_ += (uint64_t) n * strata::kernels::cpu::H * sizeof(float);
+    full_row_bytes_ += (uint64_t) n * (uint64_t) n_embd_ * sizeof(float);
     return true;
 }
 
@@ -330,7 +460,7 @@ bool ForeignExperts::finish(float* out, std::string& err) {
         remote_opt_->accumulate_host(rows, n_tok_, owned_.data());
         return true;
     }
-    constexpr size_t H = strata::kernels::cpu::H;
+    const size_t H = (size_t) n_embd_;
     for (size_t i = 0; i < original_row_.size(); ++i)
         std::memcpy(out + (size_t) original_row_[i] * H, rows + i * H, H * sizeof(float));
     return true;
@@ -341,12 +471,11 @@ bool ForeignExperts::copy_cached_blobs(const int32_t* layers, const int32_t* exp
     std::fill(hit, hit + n, 0);
     if (dev_ == nullptr || n == 0) return true;
     std::lock_guard<std::mutex> lock(read_mu_);
-    const auto& lay = strata::kernels::cpu::expert_layout();
     for (size_t i = 0; i < n; ++i) {
         if (dst[i] == nullptr) continue;
         const int32_t slot = table_.slot_of(layers[i], experts[i]);
         if (slot < 0) continue;
-        if (call_failed(lib_->api().read_slot(dev_, slot, dst[i], (int64_t) lay.blob_bytes(layers[i]), errbuf_, sizeof errbuf_),
+        if (call_failed(lib_->api().read_slot(dev_, slot, dst[i], table_.slot_bytes(slot), errbuf_, sizeof errbuf_),
                         "cache read", err)) return false;
         hit[i] = 1;
     }

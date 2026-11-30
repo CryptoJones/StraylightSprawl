@@ -12,6 +12,7 @@
 #include "strata/helper/strata_helper_abi.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -74,6 +75,22 @@ private:
 
 class ForeignExperts final : public IExpertHelper {
 public:
+    struct CustomLayout {
+        int64_t n_embd = 0;
+        int64_t n_ff = 0;
+        int64_t max_tokens = 0;
+        int64_t k = 0;
+        bool native = true;
+        std::vector<int32_t> gu_types;
+        std::vector<int32_t> d_types;
+    };
+
+    struct CustomSlotSpec {
+        int32_t layer = 0;
+        int32_t expert = 0;
+        int64_t bytes = 0;
+    };
+
     ForeignExperts() = default;
     ~ForeignExperts() override;
     ForeignExperts(const ForeignExperts&) = delete;
@@ -89,7 +106,17 @@ public:
               int64_t layers, int64_t experts, const std::vector<std::pair<int32_t, int32_t>>& ranked,
               const ExpertCache& primary, ExpertSource& source, std::vector<uint8_t>& claimed, std::string& err,
               bool auto_size = false);
+
+    /// Open and populate a helper worker using caller-supplied geometry and on-demand slot blob serialization
+    /// (for non-Qwen architectures such as `inkling2_loop`).
+    bool open_custom(std::shared_ptr<HelperWorkerLibrary> lib, int device, const std::string& label, int64_t layers,
+                     int64_t experts, const CustomLayout& layout, const std::vector<CustomSlotSpec>& slots,
+                     const std::function<bool(int32_t, int32_t, std::vector<uint8_t>&, std::string&)>& build_blob,
+                     std::string& err);
     void close();
+
+    int64_t n_embd() const { return n_embd_; }
+    int64_t k() const { return k_; }
 
     std::string label() const override { return label_; }
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
@@ -130,6 +157,13 @@ private:
     HelperSlotTable table_;
     bool native_ = false;
     bool shadow_ = false;
+    int64_t n_embd_ = 0;
+    int64_t n_ff_ = 0;
+    int64_t max_tokens_ = 0;
+    int64_t k_ = 0;
+    int64_t cap_ = 0;
+    std::vector<int32_t> gu_types_;
+    std::vector<int32_t> d_types_;
     int64_t computed_ = 0, launched_layers_ = 0;
     uint64_t returned_bytes_ = 0, full_row_bytes_ = 0;
     double ms_begin_ = 0, ms_wait_ = 0;

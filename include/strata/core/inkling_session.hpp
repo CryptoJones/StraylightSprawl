@@ -1,0 +1,180 @@
+// include/strata/core/inkling_session.hpp - Single-GPU (CUDA0) Inkling 2 Mini decode/session driver.
+//
+// Wires S3 (`inkling_ops.hpp`) and S4 (`inkling_attn.hpp`) into the 24-physical-block, 48-logical-visit
+// (`0..5`, `(6..17)x3`, `18..23`) Inkling 2 Mini schedule matching docs/INKLING2_NATIVE_DESIGN.md §1.2/§2 and
+// pinned llama.cpp src/models/inkling2.cpp / inkling2-loop.cpp.
+//
+// Scope for S5/S6: single-token / small-batch (`1 <= n_tokens <= 8`) CUDA0 decode with optional
+// `ForeignExperts` helper offload (`NVFP4 + SITU + companion .scale`) and host-mmap MoE fallback.
+#pragma once
+
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/foreign_experts.hpp"
+#include "strata/core/layout.hpp"
+#include "strata/kernels/inkling_attn.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strata::core {
+
+/// One visit in the 48-visit execution schedule of a 24-block looped `inkling2_loop` backbone.
+struct InklingVisit {
+    int32_t index = 0;        ///< Logical step index [0, n_visits)
+    int32_t physical = 0;     ///< Physical block [0, n_phys) providing shared weights
+    int32_t cache_slot = 0;   ///< Logical KV/shortconv state slot (`6..17` / `24..35` / `36..47` across passes)
+    int32_t pass = -1;        ///< -1 outside loop core, 0..loop_count-1 inside loop core
+    int32_t core_index = -1;  ///< Offset within `[loop_start, loop_end)` or -1
+    bool in_core = false;
+    bool message = false;     ///< True for loop passes `pass > 0`
+    bool is_swa = true;
+};
+
+/// Optional `ForeignExperts` worker configuration for offloading Inkling NVFP4 MoE experts.
+struct InklingHelperConfig {
+    std::shared_ptr<HelperWorkerLibrary> library;
+    int device = 0;
+    int max_slots = 0;  ///< <= 0: auto-fit NVFP4 experts leaving >= 512 MiB free on helper device; > 0: explicit cap
+    std::string label = "HELPER0";
+};
+
+/// Single-GPU (CUDA0) `inkling2_loop` decode session, with optional `ForeignExperts` MoE offload.
+class InklingSession {
+public:
+    InklingSession() = default;
+    ~InklingSession();
+    InklingSession(const InklingSession&) = delete;
+    InklingSession& operator=(const InklingSession&) = delete;
+
+    /// Open `gguf_path`, validate `inkling2_loop` metadata/tensor shapes, upload dense weights to CUDA0, and
+    /// allocate KV pools + `(3, n_sconv_channels)` shortconv state across all logical visits.
+    /// `max_context`: full-attention KV capacity in cells per full slot.
+    /// `swa_kv_cap`: SWA ring capacity in cells per SWA slot (`<= 0` defaults to `sliding_window + 8`).
+    /// `kv_q8`: false = FP16 KV storage, true = grouped-64 INT8 `kv_q8` KV storage.
+    bool open(const std::string& gguf_path, int64_t max_context, int64_t swa_kv_cap, bool kv_q8,
+              std::string& err, int max_batch = 8);
+    bool open(const std::string& gguf_path, int64_t max_context, int64_t swa_kv_cap, bool kv_q8,
+              std::string& err, int max_batch, const InklingHelperConfig* helper);
+    void close();
+
+    /// Reset sequence position to 0 and zero every slot's shortconv history ring on `stream`.
+    bool reset(std::string& err, void* stream = nullptr);
+
+    /// Decode `n_tokens` (`1 <= n_tokens <= max_batch`) consecutive tokens starting at sequence position
+    /// `pos0`, returning `n_tokens * vocab_unpadded` softcapped F32 logits in `logits_out`.
+    bool forward_tokens(const int32_t* tokens, int n_tokens, int64_t pos0, std::vector<float>& logits_out,
+                        std::string& err, void* stream = nullptr);
+
+    const ModelGeometry& geometry() const { return geom_; }
+    const std::vector<InklingVisit>& visits() const { return visits_; }
+    const strata::GgufFile* gguf() const { return gguf_.get(); }
+    const ForeignExperts* foreign_experts() const { return foreign_.get(); }
+    int64_t moe_helper_evals() const { return helper_expert_evals_; }
+    int64_t moe_cpu_fallback_evals() const { return cpu_expert_evals_; }
+
+    /// Build the ordered visit schedule for `g` (exposed for schedule verification in tests).
+    static std::vector<InklingVisit> build_visit_schedule(const ModelGeometry& g);
+
+private:
+    struct DevTensor {
+        void* dev = nullptr;
+        uint32_t type = 0;   ///< ggml_type ID (0=F32, 8=Q8_0, 30=BF16, ...)
+        int64_t ne0 = 0;
+        int64_t ne1 = 0;
+    };
+
+    struct PhysBlockWeights {
+        bool is_swa = true;
+        DevTensor attn_q, attn_k, attn_v, attn_output, attn_gate, attn_rel;
+        DevTensor attn_q_clip, attn_sink_proj, attn_rel_bias, attn_rel_clip;
+        DevTensor attn_k_conv, attn_v_conv, attn_post_conv, ffn_post_conv;
+        DevTensor ffn_res_query, ffn_norm, ffn_gate_inp, exp_probs_b;
+        DevTensor attn_norm;
+        DevTensor attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm;
+        DevTensor attn_k_conv_proj, attn_v_conv_proj;
+        DevTensor attn_res_query;
+        // Loop controllers (present only when physical block is inside `[loop_start, loop_end)`):
+        DevTensor loop_msg_query;
+        DevTensor loop_ctrl_down[4];
+        DevTensor loop_ctrl_gain[4];
+        DevTensor loop_ctrl_forget[4];
+        // Host mmap expert views (single-GPU CPU expert slice for S5):
+        const TensorInfo* ffn_gate_up_exps = nullptr;
+        const TensorInfo* ffn_gate_up_exps_scale = nullptr;
+        const TensorInfo* ffn_down_exps = nullptr;
+        const TensorInfo* ffn_down_exps_scale = nullptr;
+    };
+
+    bool upload_tensor(const char* name, DevTensor& out, std::string& err);
+    bool linear_gpu(const DevTensor& w, const float* x, float* y, int n_tokens, std::string& err, void* stream);
+    bool eval_moe(const PhysBlockWeights& pb, int32_t phys_block, int n_tokens, std::string& err);
+    bool eval_moe_cpu(const PhysBlockWeights& pb, int n_tokens, const ForeignExperts* skip_owned, std::string& err);
+
+    std::unique_ptr<strata::GgufFile> gguf_;
+    ModelGeometry geom_;
+    kernels::InklingAttnConfig attn_cfg_;
+    std::vector<InklingVisit> visits_;
+    std::unique_ptr<ForeignExperts> foreign_;
+    int64_t helper_expert_evals_ = 0;
+    int64_t cpu_expert_evals_ = 0;
+
+    int max_batch_ = 8;
+    int split_chunks_ = 16;
+    bool kv_q8_ = false;
+    int64_t max_context_ = 0;
+    int64_t swa_kv_cap_ = 0;
+
+    // Owned GPU allocations freed in close()
+    std::vector<void*> dev_allocs_;
+    void* own_stream_ = nullptr;
+
+    // Root tensors on CUDA0 (token_embd kept in host mmap)
+    const TensorInfo* token_embd_host_ = nullptr;
+    DevTensor tok_norm_, output_, output_norm_, output_res_query_;
+    std::vector<PhysBlockWeights> blocks_;
+
+    // Per-visit recurrent & KV state
+    std::vector<float*> conv_rings_;
+    std::vector<kernels::InklingKvSlot> kv_slots_;
+
+    // Scratch & residual stream buffers
+    float* d_cur_ = nullptr;
+    float* d_inpSA_ = nullptr;
+    float* d_ffn_inp_ = nullptr;
+    float* d_prelude_ = nullptr;
+    float* d_bank_out_ = nullptr;
+    float* d_in_[3] = {};
+    float* d_messages_ = nullptr;
+    float* d_ctrl_g_ = nullptr;
+    float* d_q_ = nullptr;
+    float* d_k_ = nullptr;
+    float* d_v_ = nullptr;
+    float* d_r_ = nullptr;
+    float* d_k_dyn_ = nullptr;
+    float* d_v_dyn_ = nullptr;
+    float* d_sinks_ = nullptr;
+    float* d_gate_ = nullptr;
+    float* d_attn_out_ = nullptr;
+    float* d_proj_ = nullptr;
+    float* d_attn_scratch_ = nullptr;
+    float* d_router_logits_ = nullptr;
+    int32_t* d_router_ids_ = nullptr;
+    float* d_router_w_ = nullptr;
+    float* d_moe_out_ = nullptr;
+    float* d_logits_padded_ = nullptr;
+    void* d_q8_1_scratch_ = nullptr;
+    size_t q8_1_scratch_bytes_ = 0;
+    int64_t* d_pos_ = nullptr;
+    const float** d_state_ptrs_ = nullptr;
+
+    std::vector<float*> d_block_bufs_;
+    std::vector<float*> d_bank_bufs_;
+
+    // Reusable host scratch buffers (avoid per-token heap churn)
+    std::vector<float> h_embd_, h_moe_in_, h_moe_out_, h_rw_, h_expert_w_, h_logits_full_, h_helper_rows_;
+    std::vector<int32_t> h_rids_;
+};
+
+}  // namespace strata::core

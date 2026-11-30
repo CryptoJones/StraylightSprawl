@@ -186,6 +186,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 98;
         return true;
+    case 19:   // IQ1_S
+        elems = 256;
+        bytes = 50;
+        return true;
     case 20:
         elems = 32;
         bytes = 18;
@@ -209,6 +213,14 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 24:   // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
         elems = 1;
         bytes = 1;
+        return true;
+    case 39:   // MXFP4
+        elems = 32;
+        bytes = 17;
+        return true;
+    case 40:   // NVFP4
+        elems = 64;
+        bytes = 36;
         return true;
     case 42:
         elems = 64;
@@ -577,13 +589,130 @@ private:
     std::map<std::string, std::pair<size_t, const TensorInfo*>> index_;
 };
 
-// ---- architecture guard (P1.S2). The engine is specialised to ONE model; anything else must be
-// refused with a precise error rather than silently mis-run.
+// ---- architecture guard (P1.S2). The engine refuses unknown or mismatched models with a precise
+// error rather than silently mis-running them.
+enum class ArchKind {
+    Qwen4Exp,
+    Inkling2Loop,
+};
+
 struct Qwen4ExpGuard {
     uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
              head_count_kv = 2;   // 0 = presence-only: pruned variants (GSQ-RCO Coder) legitimately ship
                                   // fewer experts than the canonical 512; the graph reads the true value
 };
+
+struct Inkling2LoopGuard {
+    uint32_t block_count = 24, hidden = 2304, experts = 128, experts_used = 8, head_count = 24, head_count_kv = 8;
+    uint32_t loop_start = 6, loop_end = 18, loop_count = 3, loop_gate_rank = 64;
+};
+
+namespace detail {
+
+inline std::string check_scalar_u64(const GgufFile& g, const char* key, uint64_t want, bool zero_wildcard = false) {
+    const MetaValue* v = g.get(key);
+    if (!v) return std::string("missing ") + key;
+    if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64)
+        return std::string(key) + " must be an integer";
+    if ((!zero_wildcard || want != 0) && v->u != want)
+        return std::string(key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(want);
+    return {};
+}
+
+inline std::string check_scalar_or_uniform_arr_u64(const GgufFile& g, const char* key, uint64_t want,
+                                                   uint32_t expected_len) {
+    const MetaValue* v = g.get(key);
+    if (!v) return std::string("missing ") + key;
+    if (v->type != MetaType::ARRAY) return check_scalar_u64(g, key, want, false);
+    if (v->count != expected_len || v->items.size() != expected_len)
+        return std::string(key) + " array length " + std::to_string(v->count) + ", expected " +
+               std::to_string(expected_len);
+    for (uint32_t i = 0; i < expected_len; ++i) {
+        if (!v->items[i].is_num() || v->items[i].u != want)
+            return std::string(key) + "[" + std::to_string(i) + "] = " + std::to_string(v->items[i].u) +
+                   ", expected " + std::to_string(want);
+    }
+    return {};
+}
+
+template <class FindTensorFn>
+inline std::string check_inkling2_tensors(const GgufFile& meta, const Inkling2LoopGuard& want,
+                                          FindTensorFn&& find_tensor) {
+    std::vector<bool> is_swa(want.block_count, false);
+    if (const MetaValue* pat = meta.get("inkling2_loop.attention.sliding_window_pattern")) {
+        if (pat->type != MetaType::ARRAY || pat->elem != MetaType::BOOL || pat->count != want.block_count ||
+            pat->items.size() != want.block_count) {
+            return "inkling2_loop.attention.sliding_window_pattern must be a bool[" +
+                   std::to_string(want.block_count) + "] array";
+        }
+        for (uint32_t i = 0; i < want.block_count; ++i) is_swa[i] = pat->items[i].u != 0;
+    } else {
+        for (uint32_t i = 0; i < want.block_count; ++i) is_swa[i] = (i % 6u) != 5u;
+    }
+
+    auto require_tensor = [&](const std::string& name) -> const TensorInfo* {
+        return find_tensor(name);
+    };
+    for (const char* root :
+         {"token_embd.weight", "token_embd_norm.weight", "output.weight", "output_norm.weight",
+          "output_res_query.weight"}) {
+        if (!require_tensor(root)) return std::string("missing required tensor ") + root;
+    }
+    static constexpr const char* kCommonSuffixes[] = {
+        "attn_q.weight",          "attn_k.weight",          "attn_v.weight",        "attn_output.weight",
+        "attn_gate.weight",       "attn_q_clip.weight",     "attn_sink_proj.weight","attn_rel.weight",
+        "attn_rel_bias.weight",   "attn_rel_clip.weight",   "attn_k_conv.weight",   "attn_v_conv.weight",
+        "attn_post_conv.weight",  "ffn_post_conv.weight",   "ffn_res_query.weight", "ffn_norm.weight",
+        "ffn_gate_inp.weight",    "ffn_gate_up_exps.weight","ffn_down_exps.weight",
+    };
+    static constexpr const char* kFullSuffixes[] = {
+        "attn_q_inp_norm.weight",  "attn_k_inp_norm.weight",  "attn_v_inp_norm.weight",
+        "attn_k_conv_proj.weight", "attn_v_conv_proj.weight",
+    };
+    static constexpr const char* kLoopCtrls[] = {"q", "k", "v", "ffn"};
+
+    for (uint32_t i = 0; i < want.block_count; ++i) {
+        const std::string p = "blk." + std::to_string(i) + ".";
+        for (const char* sfx : kCommonSuffixes) {
+            if (!require_tensor(p + sfx)) return "missing required tensor " + p + sfx;
+        }
+        if (is_swa[i]) {
+            if (!require_tensor(p + "attn_norm.weight")) return "missing required tensor " + p + "attn_norm.weight";
+        } else {
+            for (const char* sfx : kFullSuffixes) {
+                if (!require_tensor(p + sfx)) return "missing required tensor " + p + sfx;
+            }
+        }
+        if (i > 0 && !require_tensor(p + "attn_res_query.weight"))
+            return "missing required tensor " + p + "attn_res_query.weight";
+
+        if (i >= want.loop_start && i < want.loop_end) {
+            if (!require_tensor(p + "loop_msg_query.weight"))
+                return "missing required tensor " + p + "loop_msg_query.weight";
+            for (const char* c : kLoopCtrls) {
+                for (const char* role : {"_ctrl_down.weight", "_ctrl_gain.weight", "_ctrl_forget.weight"}) {
+                    const std::string name = p + "loop_" + c + role;
+                    if (!require_tensor(name)) return "missing required tensor " + name;
+                }
+            }
+        }
+
+        for (const char* exps : {"ffn_gate_up_exps", "ffn_down_exps"}) {
+            const TensorInfo* wt = require_tensor(p + exps + ".weight");
+            if (wt && wt->type == 40) {   // NVFP4 requires companion F32 per-expert .scale
+                const std::string sname = p + exps + ".scale";
+                const TensorInfo* st = require_tensor(sname);
+                if (!st) return "missing NVFP4 scale sibling " + sname;
+                if (st->type != 0 || st->shape.size() != 1 || st->shape[0] != want.experts)
+                    return "invalid NVFP4 scale sibling " + sname + " (expected F32[" +
+                           std::to_string(want.experts) + "])";
+            }
+        }
+    }
+    return {};
+}
+
+} // namespace detail
 
 inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {
     const MetaValue* arch = g.get("general.architecture");
@@ -602,12 +731,111 @@ inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& wa
         {"qwen4exp.attention.head_count_kv", want.head_count_kv},
     };
     for (const auto& r : reqs) {
+        if (const std::string err = detail::check_scalar_u64(g, r.key, r.want, true); !err.empty()) return err;
+    }
+    return {}; // empty == ok
+}
+
+inline std::string check_architecture(const GgufFile& g, const Inkling2LoopGuard& want, bool check_tensors = true) {
+    const MetaValue* arch = g.get("general.architecture");
+    if (!arch) return "missing general.architecture";
+    if (arch->s != "inkling2_loop")
+        return "architecture is '" + arch->s + "', expected 'inkling2_loop'";
+    if (const std::string err = detail::check_scalar_u64(g, "inkling2_loop.block_count", want.block_count); !err.empty())
+        return err;
+    if (const std::string err = detail::check_scalar_u64(g, "inkling2_loop.embedding_length", want.hidden); !err.empty())
+        return err;
+    if (const std::string err = detail::check_scalar_u64(g, "inkling2_loop.expert_count", want.experts); !err.empty())
+        return err;
+    if (const std::string err = detail::check_scalar_u64(g, "inkling2_loop.expert_used_count", want.experts_used);
+        !err.empty())
+        return err;
+    if (const std::string err =
+            detail::check_scalar_or_uniform_arr_u64(g, "inkling2_loop.attention.head_count", want.head_count,
+                                                    want.block_count);
+        !err.empty())
+        return err;
+    if (const std::string err =
+            detail::check_scalar_or_uniform_arr_u64(g, "inkling2_loop.attention.head_count_kv", want.head_count_kv,
+                                                    want.block_count);
+        !err.empty())
+        return err;
+    if (const std::string err = detail::check_scalar_u64(g, "inkling2_loop.loop.start", want.loop_start); !err.empty())
+        return err;
+    if (const std::string err = detail::check_scalar_u64(g, "inkling2_loop.loop.end", want.loop_end); !err.empty())
+        return err;
+    if (const std::string err = detail::check_scalar_u64(g, "inkling2_loop.loop.count", want.loop_count); !err.empty())
+        return err;
+    if (want.loop_gate_rank) {
+        if (const std::string err = detail::check_scalar_u64(g, "inkling2_loop.loop.gate_rank", want.loop_gate_rank);
+            !err.empty())
+            return err;
+    }
+    const MetaValue* split_count = g.get("split.count");
+    const bool split_meta_only = split_count && split_count->u > 1 && g.tensors().empty();
+    if (check_tensors && !split_meta_only) {
+        return detail::check_inkling2_tensors(g, want, [&](const std::string& name) { return g.find(name); });
+    }
+    return {};
+}
+
+inline std::string check_architecture(const GgufFile& g, ArchKind kind) {
+    switch (kind) {
+    case ArchKind::Qwen4Exp:
+        return check_architecture(g, Qwen4ExpGuard{});
+    case ArchKind::Inkling2Loop:
+        return check_architecture(g, Inkling2LoopGuard{});
+    }
+    return "unknown ArchKind";
+}
+
+inline std::string check_architecture(const GgufModel& m, ArchKind kind) {
+    switch (kind) {
+    case ArchKind::Qwen4Exp:
+        return check_architecture(m.meta(), Qwen4ExpGuard{});
+    case ArchKind::Inkling2Loop: {
+        const Inkling2LoopGuard want{};
+        if (const std::string err = check_architecture(m.meta(), want, false); !err.empty()) return err;
+        return detail::check_inkling2_tensors(m.meta(), want, [&](const std::string& name) { return m.find(name); });
+    }
+    }
+    return "unknown ArchKind";
+}
+
+// Opt-in metadata-only Inkling guard used by the CPU reference tests. The ArchKind/Inkling2LoopGuard path above
+// additionally validates the required tensor inventory; this one keeps the original presence-only semantics.
+struct Inkling2Guard {
+    uint32_t block_count = 24, hidden = 2304, experts = 128, experts_used = 8, head_count = 24,
+             head_count_kv = 8, loop_start = 6, loop_end = 18, loop_count = 3;
+};
+
+inline std::string check_architecture(const GgufFile& g, const Inkling2Guard& want) {
+    const MetaValue* arch = g.get("general.architecture");
+    if (!arch) return "missing general.architecture";
+    if (arch->s != "inkling2_loop")
+        return "architecture is '" + arch->s + "', this engine requires 'inkling2_loop'";
+    struct Req {
+        const char* key;
+        uint64_t want;
+    };
+    const Req reqs[] = {
+        {"inkling2_loop.block_count", want.block_count},
+        {"inkling2_loop.embedding_length", want.hidden},
+        {"inkling2_loop.expert_count", want.experts},
+        {"inkling2_loop.expert_used_count", want.experts_used},
+        {"inkling2_loop.attention.head_count", want.head_count},
+        {"inkling2_loop.attention.head_count_kv", want.head_count_kv},
+        {"inkling2_loop.loop.start", want.loop_start},
+        {"inkling2_loop.loop.end", want.loop_end},
+        {"inkling2_loop.loop.count", want.loop_count},
+    };
+    for (const auto& r : reqs) {
         const MetaValue* v = g.get(r.key);
         if (!v) return std::string("missing ") + r.key;
         if (r.want && v->u != r.want)
             return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
     }
-    return {}; // empty == ok
+    return {};
 }
 
 } // namespace strata

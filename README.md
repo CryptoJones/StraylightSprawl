@@ -14,10 +14,9 @@ It's built on [Strata](https://github.com/Niko1221/Strata) by way of [Strata-V10
 
 The binary and CMake project are still named `strata`.
 
-**Inkling 2 Mini** is also installable, but as a separate model on a separate engine: setup builds upstream
-`llama-server` from a newer llama.cpp because the Strata engine only loads `qwen4exp` GGUFs. That path has
-llama-server's own chat page and OpenAI API, not Strata's Monitor, Responses API or expert helpers. See
-[Inkling 2 Mini](docs/INKLING2.md).
+**Inkling 2 Mini** now has a native dual-GPU path: CUDA0 runs dense/attention/loop work and a HIP helper
+on the AMD card runs its NVFP4 experts. It is a text-only CLI slice (`strata generate --inkling2`), not the
+chat server; see [Inkling 2 Mini](docs/INKLING2.md).
 
 ## Where the name comes from
 

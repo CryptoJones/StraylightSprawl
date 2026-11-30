@@ -56,6 +56,31 @@ struct Geometry {
     /// 36 of the 48 layers are GDN; the rest are QSA.  Declared as a derivation rather than a third constant,
     /// because a `n_gdn_layers = 36` alongside `n_layers` and `n_qsa_layers` is a third thing to keep in step.
     int n_gdn_layers() const { return n_layers - n_qsa_layers; }
+
+    // Inkling 2 Mini (`inkling2_loop`) fields; disabled (`is_inkling == false`) for Qwen defaults.
+    bool is_inkling = false;
+    int n_phys = 48;
+    int n_swa_slots = 0;
+    int n_full_slots = 0;
+    int sliding_window = 1024;
+    int shortconv_channels = 6656;
+
+    static Geometry inkling2_mini() {
+        Geometry g;
+        g.is_inkling = true;
+        g.n_layers = 48;
+        g.n_phys = 24;
+        g.n_qsa_layers = 8;   // 8 full-attention logical slots (6, 12, 18, ... folded across passes)
+        g.n_swa_slots = 40;
+        g.n_full_slots = 8;
+        g.n_kv_heads = 8;
+        g.head_dim = 128;
+        g.kv_group = 64;
+        g.sliding_window = 1024;
+        g.ssm_d_conv = 4;
+        g.shortconv_channels = 6656;
+        return g;
+    }
 };
 
 // ---- byte costs ------------------------------------------------------------
@@ -81,6 +106,14 @@ struct Costs {
 // evicted to make room for an expert.  A planner that omits it returns a plan it cannot honour, which is the
 // failure `DoesNotClose` exists to prevent.
 inline uint64_t state_bytes(const Geometry& g) {
+    if (g.is_inkling) {
+        const uint64_t slots = (uint64_t) (g.n_swa_slots + g.n_full_slots);
+        const uint64_t sconv = slots * (uint64_t) (g.ssm_d_conv - 1) * (uint64_t) g.shortconv_channels * sizeof(float);
+        const uint64_t kv_elems = 2ull * g.n_kv_heads * g.head_dim;
+        const uint64_t kv_scales = (kv_elems / (uint64_t) g.kv_group) * 2;
+        const uint64_t swa_kv = (uint64_t) g.n_swa_slots * (uint64_t) g.sliding_window * (kv_elems + kv_scales);
+        return sconv + swa_kv;
+    }
     const uint64_t per_layer = (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads *
                                    (uint64_t) g.ssm_state_size * sizeof(float) +
                                (uint64_t) (g.ssm_d_conv - 1) * (uint64_t) g.ssm_conv_channels * sizeof(float);
@@ -92,6 +125,9 @@ inline uint64_t kv_bytes_per_token(const Geometry& g) {
     const uint64_t kv_elems = 2ull * g.n_kv_heads * g.head_dim;       // K and V
     const uint64_t kv_scales = (kv_elems / (uint64_t)g.kv_group) * 2; // fp16 scale per group
     const uint64_t per_layer = kv_elems * 1 + kv_scales;              // INT8: one byte per element
+    if (g.is_inkling) {
+        return (uint64_t) g.n_full_slots * per_layer;
+    }
     // indexer: ONE cached key per block, `idx_dim` wide, SHARED across the query heads.  See the note on
     // `indexer_key_heads` above - this term has been wrong in both directions and the derivation is why.
     const uint64_t idx_layer =
