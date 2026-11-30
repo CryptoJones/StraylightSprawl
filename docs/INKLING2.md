@@ -50,10 +50,43 @@ Add `-DSTRATA_BUILD_INKLING2_TESTS=ON` to the CUDA build to compile the syntheti
 ## Weights
 
 Use `unsloth/Inkling-2-Mini-GGUF` at pinned revision `8078d149286eec7193795413b9e0643da6d11fa1`;
-`Inkling-2-Mini-UD-Q4_K_XL.gguf` is the supported file (17.6 GB). The GGUF reader validates the architecture,
-metadata and the required tensor inventory. `setup.py` does not yet offer this model in its installer menu.
+`Inkling-2-Mini-UD-Q4_K_XL.gguf` is the supported file (17.6 GB, SHA-256 `e6427665...`).
+The GGUF reader validates the architecture, metadata and the required tensor inventory.
+The installer offers this model in its menu: `--family inkling2 --model I2-Q4_K_XL`.
 
-## Run
+## Setup (installer)
+
+The setup flow downloads the GGUF, extracts the tokenizer, builds the HIP helper library and writes a run
+config. It serves through `serve/server.py --engine strata` on port 8082 by default.
+
+```sh
+./setup.sh --family inkling2 --model I2-Q4_K_XL --yes
+```
+
+What setup does:
+
+1. Downloads `Inkling-2-Mini-UD-Q4_K_XL.gguf` into the data folder and verifies its SHA-256.
+2. Extracts the tokenizer with `tools/strata_tokenizer.py` (`pre=inkling2`) and strips `{% generation %}`
+   tags from the chat template for Jinja compatibility.
+3. Builds the HIP helper library (`strata_helper_inkling2_hip`) from the existing CMake target for the
+   detected AMD GPU architecture (e.g. `gfx1030` for the V620).
+4. Writes `strata-i2-q4_k_xl.json` with `--inkling2 <gguf>`, `--helper-worker <so>`, `--helper-device 0`,
+   `--kv int8`, `--max-context 32768`, and the tokenizer path.
+5. Writes `run-i2-q4_k_xl.sh` that starts the model through `serve/server.py --engine strata --port 8082`.
+
+## Current limits
+
+- **Text-only:** no vision projector (the mmproj is not downloaded or used).
+- **Greedy decode:** the first service slice ignores sampling keys (temperature, top-p, etc.).
+- **Q4_K_XL only:** the other quant sizes (`IQ1_S`, `Q2_K_XL`, `Q3_K_XL`, `Q8_K_XL`) are not in the
+  installer yet; only the `UD-Q4_K_XL` weight layout (NVFP4 on blocks 0–19, Q8_0 on 20–23) is covered.
+- **Needs both NVIDIA and AMD cards:** the NVIDIA card runs dense weights and attention; the AMD card
+  runs the routed experts through the HIP helper. A PC with only one kind of card cannot run it.
+- **No installer chat UI changes:** the existing setup menu and prompts are unchanged for Qwen/Swift/Coder/
+  Unsloth; inkling2 is a separate family choice.
+- **No quality or speed measurement:** no real-model benchmark has been run yet.
+
+## Run (manual / CLI)
 
 ```sh
 ./build-native/strata --inkling2 /path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf \
@@ -66,15 +99,14 @@ metadata and the required tensor inventory. `setup.py` does not yet offer this m
 
 ```sh
 # tokenizer/vocab are extracted from the GGUF with tools/strata_tokenizer.py (pre=inkling2)
-./.venv/bin/python serve/server.py --engine strata --config strata-inkling2.json --port 8082
+./.venv/bin/python serve/server.py --engine strata --config strata-i2-q4_k_xl.json --port 8082
 ```
 
 That exposes `/v1/chat/completions` and `/v1/messages` on port 8082 with CUDA0 dense + V620 experts. The
 config needs `--inkling2 <gguf>`, `--max-context`, `--helper-worker` and `--helper-device` in `args`, plus
 `tokenizer` pointing at the extracted directory. Omit `--helper-worker` to run the expert path on the host
 CPU fallback. `--resident-cpu-experts` is accepted together with a foreign helper (BACKLOG #7 fix);
-helper-owned experts are excluded from CPU pinning. First service slice decodes greedily and ignores the
-sampling keys; it is not a quality-equivalent replacement for the Qwen service.
+helper-owned experts are excluded from CPU pinning.
 
 ## Design and evidence
 

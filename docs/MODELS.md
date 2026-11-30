@@ -5,7 +5,8 @@ Strata runs one model, [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-
 The installer recommends one for your PC; this page explains the choice. Back to the [README](../README.md).
 
 > **Inkling 2 Mini** is a different architecture (`inkling2_loop`) with a native CUDA + HIP expert-helper
-> path in this build. It is not in the installer menu yet; see [INKLING2.md](INKLING2.md).
+> path in this build. It is in the installer menu (`--family inkling2`, size `I2-Q4_K_XL`);
+> see [INKLING2.md](INKLING2.md) for its current limits (text-only, greedy, needs NVIDIA + AMD cards).
 
 > **On this page:** [Pick by RAM](#pick-by-ram) · [Speed](#how-fast-is-each-size) · [The sizes](#the-sizes) ·
 > [Will it fit?](#will-it-fit) · [The versions](#the-versions) · [Adding another model](#adding-or-switching-models)

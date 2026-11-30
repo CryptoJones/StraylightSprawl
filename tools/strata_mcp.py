@@ -66,6 +66,8 @@ FALLBACK_MODELS = {
                            "less than ~80 GB of RAM part of its experts are read from the SSD",
                   "download_gb": 93.7, "ram_gb": 48, "arena_gb": 59.5, "families": ("unsloth",), "budget": True,
                   "vision": True},
+    "I2-Q4_K_XL": {"about": "Inkling 2 Mini, ~18 GB - text-only, native engine with HIP helper on an AMD card",
+                   "download_gb": 17.6, "ram_gb": 32, "arena_gb": 17.6, "families": ("inkling2",)},
 }
 FALLBACK_FAMILIES = {
     "qwen": {"title": "Qwen3.8-Flash-Next", "about": "the original model", "tag": ""},
@@ -77,6 +79,9 @@ FALLBACK_FAMILIES = {
                                                                   "of RAM part of its experts are read from the SSD "
                                                                   "(UD-Q4_K_XL, 111 GB: experimental)",
                 "tag": "unsloth-", "vision": False},
+    "inkling2": {"title": "Inkling 2 Mini", "about": "a multimodal thinking MoE with looped layers - native engine "
+                                                      "with HIP helper (docs/INKLING2.md)",
+                 "tag": "i2-"},
 }
 FALLBACK_CONTEXTS = [8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288]
 BENCH_PROMPT = ("Write a short story (about 300 words) about a lighthouse keeper who finds a message in a bottle. "
