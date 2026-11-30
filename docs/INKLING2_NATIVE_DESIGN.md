@@ -371,6 +371,18 @@ Extend `tools/iq_fixture.py` and `tests/core/gguf_fixture.hpp` to generate:
 | **S7** | **Batched Prefill for Inkling** | `src/prefill/inkling_prefill.cpp` (or micro-batched `n_tok=32..128` via `ForeignExperts::begin_reduced`) | Prompt-eval parity test (`512+` token prompt crossing `n_swa=1024` and `log_scale_floor=8192` boundaries) against `llama.cpp` `e18d1b215`. |
 | **S8** | **DSpark Drafter & `inkling2v` Vision Projector (Optional Phase 2)** | `src/core/dspark.cpp`, `src/vision/inkling2v.cpp` | Synthetic 3-layer DSpark + 2-layer ViT fixture parity vs `llama.cpp` `e18d1b215`. |
 
+### Implementation status (2026-11-30)
+
+- S0–S6 are implemented in the native engine; the `--serve` and HTTP layers, sampling, chat-boundary
+  stripping and the low-bit expert kernels are also in place. S8 (DSpark, vision) is not implemented.
+- **S7 (batched prefill)** is implemented for chunks of up to 8 tokens in `src/prefill/inkling_prefill.cpp`
+  and `src/prefill/inkling_experts.cu`, exposed as `--prefill N`. On `UD-Q4_K_XL` with the V620 helper the
+  21-token prompt went from 5.65 to 16.38 tok/s with identical greedy IDs; see `docs/INKLING2.md`. The
+  512+ token `llama.cpp` gate listed above has not been run.
+- The hot-cache mitigation in 6.1(1) is implemented as the opt-in `--expert-cache` CUDA0 primary cache.
+  It held 727 slots / 3.03 GiB and covered 75% of routed evals but did **not** improve decode
+  (10.13 vs 11.52 tok/s); the ~1,050-expert / 4.8 GiB estimate did not fit beside the live 8082 service.
+
 ---
 
 ## 6. Explicit Feasibility Risks & Smallest Useful First Vertical Slice

@@ -1142,6 +1142,127 @@ int main() {
                         p_cpu[1].c_str(), p_cpu[2].c_str(), p_cpu[3].c_str());
         }
 
+        // CUDA0 primary cache versus CPU MoE. Token 0 is bitwise. An 8-token batch stays inside the
+        // existing q8 sequence tolerance (2e-2). Later greedy ids on this fixture are not compared: the
+        // top-2 margin is smaller than the accumulated expert error, so a token id can flip with no
+        // reset bug. reset() is checked by requiring the second GEN to repeat the first.
+        {
+            strata::core::InklingPrimaryConfig pcfg;
+            pcfg.max_slots = -1;
+            pcfg.adapt_every = 0;
+            pcfg.reserve_mib = 128;
+            const std::vector<int32_t> prompt{1, 17, 42, 5, 9, 13, 21, 33, 44, 55};
+
+            strata::core::InklingSession cpu0;
+            strata::core::InklingSession gpu0;
+            require(cpu0.open(q8_gguf.string(), 64, 32, true, herr, 8), herr);
+            require(gpu0.open(q8_gguf.string(), 64, 32, true, herr, 8, nullptr, &pcfg), herr);
+            require(gpu0.primary_capacity() >= 384, "auto cache should hold the synthetic expert set");
+            std::vector<float> a0, b0;
+            require(cpu0.forward_tokens(prompt.data(), 1, 0, a0, herr), herr);
+            require(gpu0.forward_tokens(prompt.data(), 1, 0, b0, herr), herr);
+            assert_close(b0, a0, 1e-5f, 1e-5f, "primary_tok0");
+            require(gpu0.moe_primary_evals() > 0 && gpu0.moe_cpu_fallback_evals() == 0,
+                    "full primary cache should take every routed expert");
+
+            strata::core::InklingSession cpu8;
+            strata::core::InklingSession gpu8;
+            require(cpu8.open(q8_gguf.string(), 64, 32, true, herr, 8), herr);
+            require(gpu8.open(q8_gguf.string(), 64, 32, true, herr, 8, nullptr, &pcfg), herr);
+            std::vector<float> a8, b8;
+            require(cpu8.forward_tokens(prompt.data(), 8, 0, a8, herr), herr);
+            require(gpu8.forward_tokens(prompt.data(), 8, 0, b8, herr), herr);
+            assert_close(b8, a8, 2e-2f, 2e-2f, "primary_batch8");
+
+            const std::string serve_script =
+                "GEN 3 1,17,42,5,9,13,21,33,44,55\n"
+                "GEN 3 1,17,42,5,9,13,21,33,44,55\n"
+                "QUIT\n";
+            const ProcessResult s_no_cache = run_process_with_stdin(
+                strata_bin, {"--serve", "--inkling2", q8_gguf.string(), "--max-context", "64", "--kv", "int8"},
+                &serve_script);
+            const ProcessResult s_primary = run_process_with_stdin(
+                strata_bin, {"--serve", "--inkling2", q8_gguf.string(), "--max-context", "64", "--kv", "int8",
+                             "--expert-cache", "auto"},
+                &serve_script);
+            require(s_no_cache.exit_code == 0, "serve no-cache exit != 0: " + s_no_cache.output);
+            require(s_primary.exit_code == 0, "serve primary exit != 0: " + s_primary.output);
+
+            auto extract_tokens = [](const std::string& out) -> std::vector<std::string> {
+                std::vector<std::string> tokens;
+                for (const std::string& l : split_lines(out)) {
+                    if (l.rfind("T ", 0) == 0) tokens.push_back(l);
+                }
+                return tokens;
+            };
+            const auto t_no_cache = extract_tokens(s_no_cache.output);
+            const auto t_primary = extract_tokens(s_primary.output);
+            require(t_no_cache.size() == 6, "expected 6 tokens (3 per GEN x 2 GEN): " + s_no_cache.output);
+            require(t_primary.size() == 6, "expected 6 tokens with primary cache: " + s_primary.output);
+            require(t_no_cache[0] == t_primary[0] && t_no_cache[3] == t_primary[3],
+                    "prefill argmax diverged between no-cache and primary cache");
+            require(t_no_cache[0] == t_no_cache[3] && t_no_cache[1] == t_no_cache[4] &&
+                        t_no_cache[2] == t_no_cache[5],
+                    "no-cache second GEN diverged from the first");
+            require(t_primary[0] == t_primary[3] && t_primary[1] == t_primary[4] && t_primary[2] == t_primary[5],
+                    "primary second GEN diverged from the first (reset bug)");
+            std::printf("  ok %-34s first=%s primary_gen=%s,%s,%s\n", "serve_primary_cache_reset",
+                        t_primary[0].c_str(), t_primary[0].c_str(), t_primary[1].c_str(), t_primary[2].c_str());
+        }
+
+        // Primary CUDA0 cache and the helper split one forward: loop slots stay on CUDA0, early NVFP4
+        // blocks stay on the helper, Q8_0 blocks stay on the CPU. Logits must match the CPU-only session.
+        {
+            strata::core::InklingPrimaryConfig pcfg;
+            pcfg.max_slots = 24;
+            pcfg.adapt_every = 0;
+            pcfg.include_non_loop = false;
+            pcfg.include_q8_0 = false;
+            strata::core::InklingHelperConfig hcfg = full_hcfg;
+            hcfg.max_slots = 80;
+
+            strata::core::InklingSession cpu_sess;
+            strata::core::InklingSession split_sess;
+            require(cpu_sess.open(f32_gguf.string(), 64, 32, false, herr, 8), herr);
+            require(split_sess.open(f32_gguf.string(), 64, 32, false, herr, 8, &hcfg, &pcfg), herr);
+            require(split_sess.primary_capacity() > 0, "primary cache did not allocate");
+            require(split_sess.foreign_experts() != nullptr && split_sess.foreign_experts()->resident() > 0,
+                    "helper did not take any experts");
+
+            const std::vector<int32_t> prompt{1, 17, 42, 5, 9, 13, 21, 33, 44, 55};
+            std::vector<float> cpu_logits;
+            std::vector<float> split_logits;
+            strata::core::InklingPrefillStats st_cpu;
+            strata::core::InklingPrefillStats st_split;
+            require(strata::core::inkling_prefill(cpu_sess, prompt.data(), (int64_t) prompt.size(), 0, cpu_logits, herr,
+                                                 &st_cpu, 8, true),
+                    herr);
+            require(strata::core::inkling_prefill(split_sess, prompt.data(), (int64_t) prompt.size(), 0, split_logits,
+                                                 herr, &st_split, 8, true),
+                    herr);
+            require(st_cpu.chunks == 2 && st_split.chunks == 2, "10-token prefill should be two chunks of 8");
+            // FP32 primary dots on this f32-dense fixture: measured max_abs about 0.12 over 10 tokens.
+            // A missed path moves logits by ~1, and the eval counters below still require all three devices.
+            assert_close(split_logits, cpu_logits, 1.5e-1f, 1.5e-1f, "primary_helper_split_prefill");
+            require(split_sess.moe_primary_evals() > 0, "primary CUDA0 path evaluated nothing");
+            require(split_sess.moe_helper_evals() > 0, "helper path evaluated nothing");
+            require(split_sess.moe_cpu_fallback_evals() > 0, "Q8_0 CPU fallback evaluated nothing");
+
+            std::vector<float> token_logits;
+            token_logits.reserve(cpu_logits.size());
+            strata::core::InklingSession chunk_sess;
+            require(chunk_sess.open(f32_gguf.string(), 64, 32, false, herr, 8, &hcfg, &pcfg), herr);
+            for (int i = 0; i < (int) prompt.size(); ++i) {
+                std::vector<float> one;
+                require(chunk_sess.forward_tokens(prompt.data() + i, 1, i, one, herr), herr);
+                token_logits.insert(token_logits.end(), one.begin(), one.end());
+            }
+            assert_close(split_logits, token_logits, 1e-4f, 1e-4f, "prefill_chunks_vs_token");
+            std::printf("  ok %-34s primary=%lld helper=%lld cpu=%lld slots=%lld\n", "primary_helper_split",
+                        (long long) split_sess.moe_primary_evals(), (long long) split_sess.moe_helper_evals(),
+                        (long long) split_sess.moe_cpu_fallback_evals(), (long long) split_sess.primary_capacity());
+        }
+
         std::printf("inkling_session_parity: PASS\n");
         return 0;
     } catch (const std::exception& e) {

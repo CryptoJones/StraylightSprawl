@@ -145,6 +145,21 @@ public:
     bool copy_cached_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n,
                            uint8_t* hit, std::string& err) override;
 
+    /// Primary CUDA0 residency table (used when an expert subset lives on CUDA0 and skips the helper).
+    /// Call after `open()` / `open_custom()`.  Entries marked >= 0 are skipped by `begin()` (`owns(i)` stays
+    /// false, `primary_owns(i)` becomes true) and incur no helper roundtrip when every routed entry hits primary.
+    void configure_primary(int64_t layers, int64_t experts);
+    void clear_primary();
+    bool set_primary_slot(int64_t layer, int32_t expert, int32_t slot);
+    int32_t primary_slot(int64_t layer, int32_t expert) const;
+    bool primary_holds(int64_t layer, int32_t expert) const { return primary_slot(layer, expert) >= 0; }
+    bool primary_owns(int64_t index) const {
+        return index >= 0 && (size_t) index < primary_owned_.size() && primary_owned_[(size_t) index] != 0;
+    }
+    int64_t primary_resident() const { return primary_resident_; }
+    int64_t primary_hits() const { return primary_hits_; }
+    const int32_t* primary_res_data() const { return primary_res_.empty() ? nullptr : primary_res_.data(); }
+
     const HelperSlotTable& table() const { return table_; }
 
 private:
@@ -171,6 +186,10 @@ private:
     std::mutex read_mu_;
     // the current window's grouping
     std::vector<uint8_t> owned_;
+    std::vector<uint8_t> primary_owned_;
+    std::vector<int32_t> primary_res_;
+    int64_t primary_layers_ = 0, primary_experts_ = 0;
+    int64_t primary_resident_ = 0, primary_hits_ = 0;
     std::vector<int32_t> group_of_, group_id_, slot_, start_, tok_, original_row_;
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool launched_ = false;

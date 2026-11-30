@@ -2108,7 +2108,7 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
                 (long long) o.max_context);
     std::fflush(stdout);
     const int64_t vocab = session.geometry().vocab_unpadded;
-    constexpr int kInklingBatch = 8;
+    const int chunk_size = o.prefill_chunk > 0 ? (int) std::min<int64_t>(o.prefill_chunk, 8) : 8;
     std::string line;
     while (std::getline(std::cin, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -2192,18 +2192,13 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
             continue;
         }
         std::vector<float> logits;
-        int64_t pos = 0;
+        strata::core::InklingPrefillStats pstats;
         bool ok = true;
         const auto t_prompt0 = Clock::now();
-        for (size_t off = 0; off < ids.size(); off += kInklingBatch) {
-            const int n = (int) std::min<size_t>(kInklingBatch, ids.size() - off);
-            if (!session.forward_tokens(ids.data() + off, n, pos, logits, err)) {
-                ok = false;
-                break;
-            }
-            pos += n;
-        }
+        ok = strata::core::inkling_prefill(session, ids.data(), (int64_t) ids.size(), 0, logits, err, &pstats,
+                                           chunk_size, /*all_logits=*/false);
         const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_prompt0).count();
+        int64_t pos = (int64_t) ids.size();
         int32_t next = 0;
         if (ok && max_new > 0) {
             if (logits.size() < (size_t) vocab) {
@@ -2241,6 +2236,17 @@ static void inkling2_serve(const Options& o, strata::core::InklingSession& sessi
         std::printf("DONE %d %zu %.2f %.2f %s\n", emitted, ids.size(), prompt_ms, decode_ms,
                     finish_reason.c_str());
         std::fflush(stdout);
+        if (o.stats) {
+            const double p_tps = prompt_ms > 0.0 ? (double) ids.size() / (prompt_ms / 1000.0) : 0.0;
+            const double d_tps = decode_ms > 0.0 ? (double) emitted / (decode_ms / 1000.0) : 0.0;
+            std::fprintf(stderr,
+                         "inkling2-serve stats: prompt=%zu (%.2f tok/s, chunks=%lld, chunk=%d) decode=%d (%.2f tok/s) "
+                         "primary=%lld helper=%lld cpu=%lld resident=%lld/%lld swaps=%lld\n",
+                         ids.size(), p_tps, (long long) pstats.chunks, pstats.chunk_size, emitted, d_tps,
+                         (long long) session.moe_primary_evals(), (long long) session.moe_helper_evals(),
+                         (long long) session.moe_cpu_fallback_evals(), (long long) session.primary_resident(),
+                         (long long) session.primary_capacity(), (long long) session.primary_swaps());
+        }
     }
 }
 
@@ -2277,12 +2283,33 @@ int run_inkling2_cli(const Options& o) {
         hcfg_ptr = &hcfg;
     }
 
+    strata::core::InklingPrimaryConfig pcfg;
+    const strata::core::InklingPrimaryConfig* pcfg_ptr = nullptr;
+    if (o.expert_cache != 0) {
+        pcfg.max_slots = o.expert_cache;
+        pcfg.reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 512;
+        pcfg.adapt_every = o.adapt_every;
+        pcfg.adapt_swaps = o.adapt_swaps;
+        pcfg.adapt_decay = o.adapt_decay;
+        pcfg.adapt_min_gain = o.adapt_min_gain;
+        pcfg.profile_path = o.expert_profile;
+        pcfg_ptr = &pcfg;
+    }
+
     strata::core::InklingSession session;
     constexpr int kInklingBatch = 8;
     const bool kv_q8 = o.kv == "int8";
-    if (!session.open(o.inkling2_gguf, o.max_context, /*swa_kv_cap=*/0, kv_q8, err, kInklingBatch, hcfg_ptr)) {
+    if (!session.open(o.inkling2_gguf, o.max_context, /*swa_kv_cap=*/0, kv_q8, err, kInklingBatch, hcfg_ptr,
+                      pcfg_ptr)) {
         std::fprintf(stderr, "strata generate --inkling2: %s\n", err.c_str());
         return 1;
+    }
+    if (session.primary_capacity() > 0) {
+        std::fprintf(stderr,
+                     "strata generate: inkling2 primary CUDA0 expert cache: %lld slots (%.2f GiB, adapt_every=%d, "
+                     "adapt_swaps=%d)\n",
+                     (long long) session.primary_capacity(), session.primary_cache_gib(), pcfg.adapt_every,
+                     pcfg.adapt_swaps);
     }
     if (o.serve) {
         inkling2_serve(o, session);
@@ -2304,15 +2331,14 @@ int run_inkling2_cli(const Options& o) {
     }
 
     std::vector<float> logits;
-    int64_t pos = 0;
-    for (size_t off = 0; off < prompt_toks.size(); off += kInklingBatch) {
-        const int n = (int) std::min<size_t>(kInklingBatch, prompt_toks.size() - off);
-        if (!session.forward_tokens(prompt_toks.data() + off, n, pos, logits, err)) {
-            std::fprintf(stderr, "strata generate --inkling2: %s\n", err.c_str());
-            return 1;
-        }
-        pos += n;
+    strata::core::InklingPrefillStats pstats;
+    const int chunk_size = o.prefill_chunk > 0 ? (int) std::min<int64_t>(o.prefill_chunk, kInklingBatch) : kInklingBatch;
+    if (!strata::core::inkling_prefill(session, prompt_toks.data(), (int64_t) prompt_toks.size(), 0, logits, err,
+                                       &pstats, chunk_size, /*all_logits=*/false)) {
+        std::fprintf(stderr, "strata generate --inkling2: %s\n", err.c_str());
+        return 1;
     }
+    int64_t pos = (int64_t) prompt_toks.size();
 
     const int64_t vocab = session.geometry().vocab_unpadded;
     auto check_and_argmax = [&](const float* row, int64_t step_pos) -> int32_t {
@@ -2332,25 +2358,49 @@ int run_inkling2_cli(const Options& o) {
         return best_id;
     };
 
-    const float* last_row = logits.data() + (logits.size() - (size_t) vocab);
-    int32_t next_tok = check_and_argmax(last_row, pos - 1);
     std::vector<int32_t> generated;
-    generated.reserve((size_t) o.max_new);
-    for (int64_t g = 0; g < o.max_new; ++g) {
-        generated.push_back(next_tok);
-        if (g + 1 >= o.max_new) break;
-        if (!session.forward_tokens(&next_tok, 1, pos, logits, err)) {
-            std::fprintf(stderr, "strata generate --inkling2: %s\n", err.c_str());
-            return 1;
+    const auto t_dec0 = Clock::now();
+    if (o.max_new > 0) {
+        const float* last_row = logits.data() + (logits.size() - (size_t) vocab);
+        int32_t next_tok = check_and_argmax(last_row, pos - 1);
+        generated.reserve((size_t) o.max_new);
+        for (int64_t g = 0; g < o.max_new; ++g) {
+            generated.push_back(next_tok);
+            if (g + 1 >= o.max_new) break;
+            if (!session.forward_tokens(&next_tok, 1, pos, logits, err)) {
+                std::fprintf(stderr, "strata generate --inkling2: %s\n", err.c_str());
+                return 1;
+            }
+            ++pos;
+            next_tok = check_and_argmax(logits.data(), pos - 1);
         }
-        ++pos;
-        next_tok = check_and_argmax(logits.data(), pos - 1);
     }
+    const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
 
     std::printf("inkling2: visits=%zu prompt_tokens=%zu generated=[", session.visits().size(), prompt_toks.size());
     for (size_t i = 0; i < generated.size(); ++i) std::printf("%s%d", i ? "," : "", generated[i]);
-    std::printf("] helper_evals=%lld cpu_fallback_evals=%lld\n", (long long) session.moe_helper_evals(),
+    std::printf("] primary_evals=%lld helper_evals=%lld cpu_fallback_evals=%lld\n",
+                (long long) session.moe_primary_evals(), (long long) session.moe_helper_evals(),
                 (long long) session.moe_cpu_fallback_evals());
+    if (o.stats) {
+        const int64_t tot_evals =
+            session.moe_primary_evals() + session.moe_helper_evals() + session.moe_cpu_fallback_evals();
+        const double p_pct = tot_evals > 0 ? 100.0 * (double) session.moe_primary_evals() / (double) tot_evals : 0.0;
+        const double d_tps = decode_ms > 0.0 ? (double) generated.size() / (decode_ms / 1000.0) : 0.0;
+        std::fprintf(stderr,
+                     "inkling2 stats: prompt=%lld tok in %.2f ms (%.2f tok/s, chunks=%lld, chunk_size=%d) | "
+                     "decode=%zu tok in %.2f ms (%.2f tok/s)\n"
+                     "inkling2 cache: primary=%lld/%lld slots (%.2f GiB), swaps=%lld, "
+                     "evals: primary=%lld (%.1f%%), helper=%lld, cpu=%lld\n"
+                     "inkling2 timing_ms: dense_attn=%.1f moe_primary=%.1f moe_helper=%.1f moe_cpu=%.1f head=%.1f\n",
+                     (long long) pstats.prompt_tokens, pstats.ms_total, pstats.tok_per_sec,
+                     (long long) pstats.chunks, pstats.chunk_size, generated.size(), decode_ms, d_tps,
+                     (long long) session.primary_resident(), (long long) session.primary_capacity(),
+                     session.primary_cache_gib(), (long long) session.primary_swaps(),
+                     (long long) session.moe_primary_evals(), p_pct, (long long) session.moe_helper_evals(),
+                     (long long) session.moe_cpu_fallback_evals(), session.ms_dense_attn(),
+                     session.ms_moe_primary(), session.ms_moe_helper(), session.ms_moe_cpu(), session.ms_head());
+    }
     return 0;
 }
 

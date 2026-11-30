@@ -509,7 +509,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp
     src/core/conversation_disk.cpp src/core/arch_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp
-    src/core/peer_experts.cpp src/core/inkling_session.cpp)
+    src/core/peer_experts.cpp src/core/inkling_session.cpp src/prefill/inkling_experts.cu)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target}
     ${CMAKE_DL_LIBS})   # Frankenstein: dlopen of a helper worker library (foreign_experts.cpp)
@@ -651,7 +651,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp
-    src/prefill/vram_plan.cpp)
+    src/prefill/vram_plan.cpp src/prefill/inkling_prefill.cpp)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
@@ -702,7 +702,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           POSITION_INDEPENDENT_CODE ON PREFIX "lib" OUTPUT_NAME "inkling2_mock_helper")
 
     # Inkling 2 Mini end-to-end 48-visit CUDA0 decode session parity against FP64 CPU oracle (exit 77 without CUDA)
-    add_executable(inkling_session_parity tests/cuda/inkling_session_parity.cpp)
+    add_executable(inkling_session_parity tests/cuda/inkling_session_parity.cpp src/prefill/inkling_prefill.cpp)
     target_include_directories(inkling_session_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(inkling_session_parity PRIVATE strata_engine CUDA::cudart)
     add_dependencies(inkling_session_parity inkling2_mock_helper)
