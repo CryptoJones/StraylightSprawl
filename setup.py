@@ -68,6 +68,7 @@ HF_REVISIONS = {
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "b22d729eae29b5796f76fb70f91aef549b9fc52c",   # 2026-09-24
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "5348543e0147355ac9cbcb031184a3546350988e",  # 2026-09-29
     "unsloth/Qwen3.8-Flash-Next-GGUF": "38bb39ee97821de2c9009abb7e93950eec396e66",                   # 2026-09-30
+    "unsloth/Inkling-2-Mini-GGUF": "8078d149286eec7193795413b9e0643da6d11fa1",                      # 2026-11-24
 }
 
 
@@ -165,6 +166,15 @@ def ms_meta(repo: str, path: str):
 HF = hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
 LLAMA_CPP_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
 LLAMA_CPP_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_CPP_COMMIT}.zip"
+# Inkling 2 Mini (Thinking Machines Lab) is a different architecture: inkling2_loop, a looped 128-expert MoE.
+# The native Strata engine loads it with `strata --inkling2`; the HIP helper library runs experts on an AMD card.
+# Only the UD-Q4_K_XL quant is supported by the installer (the weight layout the engine covers: NVFP4 blocks 0-19,
+# Q8_0 blocks 20-23).  Exact bytes and SHA-256 at the pinned revision, from the Hub's LFS pointers.
+INKLING2_REPO = "unsloth/Inkling-2-Mini-GGUF"
+INKLING2_FILES = {
+    "Inkling-2-Mini-UD-Q4_K_XL.gguf": (17629760736, "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"),
+}
+INKLING2_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 
 # The ready-made engine: <PREBUILT_URL><asset>, a zip with strata(.exe), strata-vision(.exe) and BUILD.json, built
 # by tools/make_release.py.  Set this to the GitHub release download folder when publishing, e.g.
@@ -230,7 +240,15 @@ MODELS = {
                   "download_gb": 93.7, "ram_gb": 48, "arena_gb": 59.5, "families": ("unsloth",), "budget": True,
                   "shards": 3, "file": "Qwen3.8-Flash-Next-{q}-0000{i}-of-00003.gguf", "engine": (0, 1, 38),
                   "vision": True},
+    # Inkling 2 Mini: a DIFFERENT architecture (inkling2_loop, looped 128-expert MoE).  The Strata engine loads
+    # it natively with `strata --inkling2`; the HIP helper runs experts on an AMD card.  Only Q4_K_XL is supported.
+    # Text-only, greedy decode, no vision; served through serve/server.py --engine strata (port 8082 by default).
+    "I2-Q4_K_XL": {"about": "Inkling 2 Mini, ~18 GB - text-only, native engine with HIP helper on an AMD card",
+                   "download_gb": 17.6, "ram_gb": 32, "arena_gb": 17.6, "families": ("inkling2",)},
 }
+# The PC check and the RAM floor below are about the engine's Qwen models only: Inkling 2 Mini has its own sizing
+# in inkling_setup, and its GGUF must not make a Strata install look like it fits a 16 GB PC.
+STRATA_MODELS = {m: d for m, d in MODELS.items() if "inkling2" not in d.get("families", ())}
 # The experimental Unsloth file's four shards at the pinned revision: name -> (bytes, sha256), checked after the
 # download (setup trusts no other model file by name and size alone either: check_shards reads their directories).
 UNSLOTH_SHARDS = {
@@ -297,6 +315,14 @@ FAMILIES = {
                 "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf", "name": "qwen3.8-flash-next-unsloth",
                 "vision": False, "pack_args": ["--compat-bf16"],
                 "sha256": {**UNSLOTH_SHARDS, **UNSLOTH_IQ4_XS_SHARDS}},
+    # A different model AND a different engine: the native Strata path (`strata --inkling2`).  The HIP helper
+    # library runs the routed experts on an AMD card (strata_helper_inkling2_hip).  Only Q4_K_XL is supported.
+    # Text-only, greedy decode; served through serve/server.py --engine strata on a distinct port (8082).
+    "inkling2": {"title": "Inkling 2 Mini", "by": "Thinking Machines Lab; GGUF by Unsloth",
+                 "about": "a multimodal thinking MoE with looped layers - native engine with HIP helper "
+                          "(docs/INKLING2.md)",
+                 "hf": hf(INKLING2_REPO), "file": "Inkling-2-Mini-UD-{q}.gguf", "tag": "i2-",
+                 "name": "inkling-2-mini", "sha256": INKLING2_FILES},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # EXPERIMENTAL, off by default (setup asks): a control vector shipped with the repository, see its README
@@ -4762,6 +4788,172 @@ def resolve_rope(ctx: int, scaling, scale, trained: int = 262144):
     return scaling or "yarn", scale if scale is not None else derived_factor(ctx, trained)
 
 
+# ------------------------------------------------------------------------------------------------ Inkling 2 native
+def build_inkling2_hip_helper(archs: list[str]) -> Path:
+    """Compile the HIP helper library for Inkling 2 from the CMake target `strata_helper_inkling2_hip`.  The library
+    lives in engine-inkling/ beside the CUDA engine.  Rebuilt when the source or the target architectures change."""
+    out_dir = ROOT / "engine-inkling"
+    out_dir.mkdir(exist_ok=True)
+    stamp = out_dir / "helper-BUILD.json"
+    meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
+    so_name = "libstrata_helper_inkling2_hip.so" if not WIN else "strata_helper_inkling2_hip.dll"
+    so = out_dir / so_name
+    if so.exists() and set(meta.get("archs", [])) >= set(archs):
+        ok("HIP helper library already built for this PC")
+        return so
+    if not (shutil.which("c++") or shutil.which("g++")) or not shutil.which("git"):
+        fail("a C++ compiler and git are needed to compile the HIP helper",
+             "Ubuntu/Debian: sudo apt install build-essential git   Fedora: sudo dnf install gcc-c++ git")
+    root, dirs = rocm_root(archs)
+    libs = [str(Path(d).parent) for d in dirs[1:]]
+    bitcode = next((p for p in (root / "lib" / "llvm" / "amdgcn" / "bitcode", root / "amdgcn" / "bitcode")
+                    if p.is_dir()), root / "amdgcn" / "bitcode")
+    os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr",
+                       "ROCM_PATH": str(root), "HIP_PATH": str(root)})
+    os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "llvm" / "bin"),
+                                          os.environ.get("PATH", "")])
+    llama = get_llama_cpp()
+    say(f"  Compiling the Inkling 2 HIP helper for {', '.join(archs)} (10-20 minutes, once) ...")
+    bdir = ROOT / "build-inkling2-hip"
+    cmake_build(ROOT, bdir, "strata_helper_inkling2_hip",
+                ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                 "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+                 f"-DCMAKE_HIP_COMPILER={root / 'llvm' / 'bin' / 'clang++'}",
+                 f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                 "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
+                 f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={bitcode}",
+                 f"-DSTRATA_GGML_DIR={llama}"], None, "")
+    built_so = bdir / so_name
+    if not built_so.exists():
+        # some CMake layouts put the library in a subfolder
+        candidates = list(bdir.rglob(so_name))
+        if candidates:
+            built_so = candidates[0]
+        else:
+            fail("HIP helper library was built but not found", "check the CMake output above")
+    shutil.copy2(built_so, so)
+    stamp.write_text(json.dumps({"archs": archs, "backend": "hip"}, indent=1))
+    ok(f"HIP helper: {so}")
+    return so
+
+
+def _strip_generation_tags(template: str) -> str:
+    """Strip llama.cpp `{% generation %}...{% endgeneration %}` tags from a Jinja chat template.  The native engine's
+    Jinja processor does not recognise these markers; the Qwen path never had them but Inkling 2's template does."""
+    return re.sub(r"\{%-?\s*(?:generation|endgeneration)\s*-?%\}\s*", "", template)
+
+
+def inkling_setup(a, port) -> int:
+    """Inkling 2 Mini through the native Strata engine (`strata --inkling2`).  The CUDA engine runs dense weights,
+    attention, short convolutions, the loop controller and the output head; the HIP helper library runs the NVFP4
+    routed experts on an AMD card.  Text-only, greedy decode; served through `serve/server.py --engine strata` on
+    a distinct port (8082 by default).  Nothing here touches the Qwen engine or its config."""
+    fam = FAMILIES["inkling2"]
+    step(2, "your choices")
+    names = [m for m in MODELS if "inkling2" in MODELS[m].get("families", ())]
+    if a.model and a.model not in names:
+        fail(f"Inkling 2 Mini has no {a.model} size", "choose one of: " + ", ".join(names))
+    say("  Inkling 2 Mini runs through the native Strata engine with a HIP helper on an AMD card.")
+    say("  Text-only, greedy decode; served through serve/server.py --engine strata (docs/INKLING2.md).")
+    for i, m in enumerate(names, 1):
+        d = MODELS[m]
+        say(f"  {i}) {m:11s} {d['about']}; download {d['download_gb']:.1f} GB, about {d['ram_gb']:.0f} GB of memory")
+    rec = str(names.index("I2-Q4_K_XL") + 1) if "I2-Q4_K_XL" in names else "1"
+    model = a.model or names[int(ask("Which size?", [str(i) for i in range(1, len(names) + 1)], rec, a.yes)) - 1]
+    quant = model[3:]                                   # I2-Q4_K_XL -> Q4_K_XL (the GGUF's own suffix)
+    say()
+    say("  Context = how much text the model can see at once. Inkling 2 Mini was trained up to 1M tokens, but a")
+    say("  longer context costs VRAM for the KV cache; the looped layers also run three times per token.")
+    for i, c in enumerate(INKLING2_CONTEXTS, 1):
+        say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == 32768 else ""))
+    ctx = a.context or INKLING2_CONTEXTS[int(ask("Context?", [str(i) for i in range(1, len(INKLING2_CONTEXTS) + 1)],
+                                                  str(INKLING2_CONTEXTS.index(32768) + 1), a.yes)) - 1]
+    if ctx not in INKLING2_CONTEXTS:
+        ok(f"context: {ctx} tokens (as requested)")
+    else:
+        ok(f"context: {ctx} tokens")
+    kv = "int8"                                         # the native engine's default for Inkling 2
+    ok("KV cache: 8-bit")
+    models_dir = Path(a.models_dir) / "inkling2"
+    gguf = models_dir / fam["file"].format(q=quant)
+    want = [gguf]
+    need = sum(INKLING2_FILES[p.name][0] for p in want) / 1e9
+    if free_gb(models_dir) < need:
+        fail(f"not enough free disk space in {models_dir}: need ~{need:.0f} GB",
+             "use --models-dir on a bigger drive")
+    step(3, "Python packages")
+    pip_install(["regex"], "regex (for the tokenizer)")
+    step(4, "the HIP helper library")
+    # Find an AMD GPU to build the helper for; the native engine needs an AMD card for the expert path.
+    amd = [g for g in amd_gpus() if amd_problem(g) is None]
+    if not amd:
+        fail("Inkling 2 needs an AMD GPU for the HIP helper (the expert path)",
+             "the native engine runs dense weights on NVIDIA and experts on AMD; see docs/INKLING2.md")
+    helper_gpu = min(amd, key=amd_rank)
+    helper_archs = sorted({helper_gpu["arch"]})
+    helper_so = build_inkling2_hip_helper(helper_archs)
+    step(5, "downloading Inkling 2 Mini " + quant)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    for p in want:
+        if a.gguf_dir and p.is_file():
+            ok(f"{p.name} already downloaded")
+            continue
+        download(fam["hf"] + p.name, p, "model")
+        verify_sha256(p, *fam["sha256"][p.name])
+        ok(f"{p.name} verified (SHA-256)")
+    check_shards([gguf])
+    # Extract the tokenizer (pre=inkling2) from the GGUF, and strip {% generation %} tags from the chat template
+    # for Jinja compatibility with serve/server.py.
+    step(6, "the tokenizer")
+    tok_dir = models_dir / "tokenizer"
+    if not (tok_dir / "vocab.json").exists():
+        run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"),
+             "--gguf", str(gguf), "--out", str(models_dir)])
+        # strip {% generation %} tags from the extracted chat template
+        tpl = tok_dir / "chat_template.jinja"
+        if tpl.exists():
+            text = tpl.read_text(encoding="utf-8")
+            stripped = _strip_generation_tags(text)
+            if stripped != text:
+                tpl.write_text(stripped, encoding="utf-8")
+                ok("chat template: stripped {% generation %} tags for Jinja")
+        ok(f"tokenizer: {tok_dir}")
+    else:
+        ok("tokenizer already extracted")
+    step(7, "writing the config and start script")
+    args = ["--inkling2", str(gguf),
+            "--helper-worker", str(helper_so),
+            "--helper-device", "0",
+            "--kv", kv,
+            "--max-context", str(ctx)]
+    cfg = {"exe": str(ROOT / ("strata.exe" if WIN else "strata")),
+           "args": args,
+           "cwd": str(ROOT),
+           "tokenizer": str(tok_dir),
+           "model_name": f"inkling-2-mini-{quant.lower()}",
+           "log": str(ROOT / f"strata-i2-{quant.lower()}.log"),
+           "port": port}
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = ROOT / f"strata-i2-{quant.lower()}.json"
+    write_setup_config(cfg_path, cfg)
+    script = write_run_script("i2-" + quant.lower(), cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1")
+    say(f"  Anthropic:        http://127.0.0.1:{port}/v1/messages")
+    say("  Next time:        just run ./setup.sh (or " + script.name + ") - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
 # ------------------------------------------------------------------------------------------------ main
 def sycl_setup(argv) -> int:
     """--backend sycl: the Intel Arc engine (the SYCL port in sycl/, PR #423), experimental. There is no ready-made
@@ -4958,6 +5150,8 @@ def main() -> int:
     # choice, and asked once when the PC has cards that could share the model
     run_gpu = start_gpus(a.gpus) or a.gpu
     port = a.port or 8080                              # a new install's port (issue #32: --port for an existing one)
+    if a.family == "inkling2":                         # a different model AND a different engine: no Strata checks
+        return inkling_setup(a, a.port or 8082)
     if have and a.calibrate and not (a.setup or a.model or a.family or a.check):
         if not a.build:
             update_installed_engine(a.prebuilt)
@@ -5101,7 +5295,7 @@ def main() -> int:
              + ": Strata will run, but most experts stay on the CPU and it will be slow")
     ram = ram_gb()
     cpu, avx2, avx512 = cpu_info()
-    need = min(d["ram_gb"] for d in MODELS.values())
+    need = min(d["ram_gb"] for d in STRATA_MODELS.values())
     low_ok = low_ram_fits("IQ1_M", ram, low_ram_vram(gpu)) and a.low_ram != "off"   # the smallest model, mapped
     if ram < need - 4 and not a.check and not low_ok:
         # every model keeps ALL its experts in RAM (23+ GB); VRAM only holds a copy of the most-used ones, so a
@@ -5146,7 +5340,7 @@ def main() -> int:
     if a.check:
         say()
         any_fits = False
-        for m, d in MODELS.items():
+        for m, d in STRATA_MODELS.items():
             verdict = "fits" if ram >= d["ram_gb"] else "tight" if ram >= d["ram_gb"] - 8 else "does not fit"
             if d.get("budget"):
                 verdict = (("EXPERIMENTAL, " if d.get("experimental") else "") +
