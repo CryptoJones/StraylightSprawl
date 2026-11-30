@@ -11,11 +11,14 @@ earlier llama-server experiment, which could not use both cards together.
 
 This is a first vertical slice, not full parity with the Qwen experience:
 
-- **Works:** text-only one/few-token decode with `strata generate --inkling2`; 24 physical / 48 logical
+- **Works:** text-only one/few-token decode with `strata --inkling2`; 24 physical / 48 logical
   visits; F32, Q8_0/BF16 dense and NVFP4/Q8_0 experts; CUDA0 + HIP0 expert offload through `ForeignExperts`.
 - **Verified on hardware:** RTX 4060 (CUDA 13.1, sm_89) and Radeon Pro V620 (gfx1030, ROCm 7.1).
   Parity suites pass for the GGUF reader, CPU oracle, CUDA ops, attention, session decode, CUDA expert
   kernels and the HIP helper (max relative error 0.095 against the CPU oracle, tolerance 0.10).
+- **Executed on this machine:** the pinned 17.6 GB `UD-Q4_K_XL` GGUF loaded on the 4060 with the V620 helper
+  (29.96 GiB free) and decoded 32 tokens with `--tokens "15496,995"`: 48 visits, `helper_evals=11616`,
+  `cpu_fallback_evals=1056`. No quality claim is made for those token IDs.
 - **Not included yet:** chat web UI, OpenAI/Anthropic HTTP APIs, `--serve` protocol, MCP tools, vision
   projector, DSpark drafter, chunked prefill, and the smaller `IQ1_S`/`Q2_K_XL`/`Q3_K_XL` or `Q8_K_XL`
   expert formats. Only the `UD-Q4_K_XL` weight layout (NVFP4 on blocks 0–19, Q8_0 on 20–23) is covered.
@@ -53,7 +56,7 @@ metadata and the required tensor inventory. `setup.py` does not yet offer this m
 ## Run
 
 ```sh
-./build-native/strata generate --inkling2 /path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf \
+./build-native/strata --inkling2 /path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf \
   --tokens "1,2,3" --max-new 64 --max-context 32768 \
   --helper-worker ./build-hip-native/libstrata_helper_inkling2_hip.so --helper-device 0
 ```
