@@ -18,6 +18,7 @@
 //   3. out = sum_e(w_e * out_e)
 #include "strata/inkling2_expert.hpp"
 #include "strata/inkling2_nvfp4.hpp"
+#include "strata/artifact/dequant.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -178,6 +179,57 @@ static float dot_nvfp4_row(const NVFP4Block* row, const float* x, int64_t n) {
         sum += partial;
     }
     return sum;
+}
+
+static float dot_q8_0_row(const uint8_t* row, const float* x, int64_t n) {
+    const int64_t n_blocks = n / kQ8_0BlockElems;
+    float sum = 0.0f;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row + b * kQ8_0BlockBytes;
+        const float d = strata::fp16_to_fp32(strata::read_u16(blk));
+        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+        const float* xb = x + b * kQ8_0BlockElems;
+        float partial = 0.0f;
+        for (int i = 0; i < kQ8_0BlockElems; ++i)
+            partial += d * static_cast<float>(qs[i]) * xb[i];
+        sum += partial;
+    }
+    return sum;
+}
+
+void dequant_q8_0_row_ref(const uint8_t* src, float* dst, int64_t n_elements) {
+    for (int64_t i = 0; i < n_elements; i += kQ8_0BlockElems)
+        strata::dequantize_q8_0(src + (i / kQ8_0BlockElems) * kQ8_0BlockBytes, dst + i);
+}
+
+static float situ_q8_ref(float g, float u, float act_beta, float act_linear_beta) {
+    const float sigmoid_g = 1.0f / (1.0f + std::exp(-g));
+    return (act_beta * std::tanh(g / act_beta) * sigmoid_g) * (act_linear_beta * std::tanh(u / act_linear_beta));
+}
+
+int compute_single_expert_q8_0_ref(
+    const Q8_0ExpertBlob& blob,
+    const float* x,
+    int64_t n_embd,
+    int64_t n_ff_exp,
+    float act_beta,
+    float act_linear_beta,
+    float* out)
+{
+    const uint8_t* gu = blob.gate_up;
+    const uint8_t* dn = blob.down;
+    const size_t gu_stride = q8_0_row_bytes(n_embd);
+    const size_t dn_stride = q8_0_row_bytes(n_ff_exp);
+
+    std::vector<float> ff(static_cast<size_t>(n_ff_exp));
+    for (int64_t i = 0; i < n_ff_exp; ++i) {
+        const float g = dot_q8_0_row(gu + static_cast<size_t>(i) * gu_stride, x, n_embd) * blob.gate_up_scale;
+        const float u = dot_q8_0_row(gu + static_cast<size_t>(n_ff_exp + i) * gu_stride, x, n_embd) * blob.gate_up_scale;
+        ff[static_cast<size_t>(i)] = situ_q8_ref(g, u, act_beta, act_linear_beta);
+    }
+    for (int64_t j = 0; j < n_embd; ++j)
+        out[j] = dot_q8_0_row(dn + static_cast<size_t>(j) * dn_stride, ff.data(), n_ff_exp) * blob.down_scale;
+    return 0;
 }
 
 // Dequantize one NVFP4 row to FP32 (CPU reference).

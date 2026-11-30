@@ -12,10 +12,11 @@
 // The full model integration (graph, attention, etc.) is out of scope.
 //
 // Scale semantics:
-//   - NVFP4 weights have per-16-element-sub-block UE4M3 scales
+//   - NVFP4 weights have per-16-element-sub-block UE4M3 scales plus a companion F32 per expert
+//   - Q8_0 weights (ggml type 8) are 34-byte blocks: fp16 d + 32 int8, no companion scale
 //   - Activations are FP32 (or quantized to Q8_1 for faster matmul)
 //   - Output is FP32
-//   - Tolerance: ~1e-3 relative error vs FP32 reference (documented in tests)
+//   - Tolerance: NVFP4 ~5e-5, Q8_0 ~1e-3 relative error vs the CPU reference
 #pragma once
 
 #include "strata/inkling2_nvfp4.hpp"
@@ -38,6 +39,22 @@ constexpr int64_t kInkling2NExpertUsed = 8; // top-k experts per token
 constexpr float kInkling2ActBeta = 4.0f;        // gate softcap
 constexpr float kInkling2ActLinearBeta = 25.0f; // up/linear softcap
 
+// ggml types the HIP helper dispatches on. Q8_0 has no companion scale tensor.
+constexpr int kGgmlTypeQ8_0 = 8;
+constexpr int kGgmlTypeNVFP4 = 40;
+constexpr int kQ8_0BlockElems = 32;
+constexpr int kQ8_0BlockBytes = 34;   // fp16 d + int8 qs[32]
+
+inline size_t q8_0_row_bytes(int64_t n) {
+    return static_cast<size_t>(n / kQ8_0BlockElems) * static_cast<size_t>(kQ8_0BlockBytes);
+}
+
+inline size_t q8_0_expert_blob_bytes(int64_t n_embd, int64_t n_ff_exp) {
+    // gate_up: (2*n_ff_exp) rows of n_embd. down: n_embd rows of n_ff_exp. No scale tail.
+    return static_cast<size_t>(2 * n_ff_exp) * q8_0_row_bytes(n_embd)
+         + static_cast<size_t>(n_embd) * q8_0_row_bytes(n_ff_exp);
+}
+
 // One expert's weight blob layout (NVFP4 format with companion scales).
 // Bytes are the GGUF tensors copied per expert, ne[0] contiguous:
 //   gate_up: (2*n_ff_exp) rows of n_embd. Rows [0, n_ff) are gate, [n_ff, 2*n_ff) are up.
@@ -50,6 +67,17 @@ struct NVFP4ExpertBlob {
     float down_scale;        // per-expert F32 scale for down output (1.0 if non-NVFP4)
     size_t gate_up_bytes;    // nvfp4_row_bytes(2*n_ff_exp) * n_embd
     size_t down_bytes;       // nvfp4_row_bytes(n_embd) * n_ff_exp
+};
+
+// One Q8_0 expert. Same row order as NVFP4ExpertBlob, ggml block_q8_0 packing, scales 1 when
+// the GGUF has no ffn_*_exps.scale tensor (Inkling 2 Mini blocks 20-23).
+struct Q8_0ExpertBlob {
+    const uint8_t* gate_up;
+    const uint8_t* down;
+    float gate_up_scale;
+    float down_scale;
+    size_t gate_up_bytes;
+    size_t down_bytes;
 };
 
 // Compute bytes needed for one NVFP4 expert blob
@@ -129,6 +157,20 @@ namespace cpu {
 
 // Dequantize one NVFP4 row to FP32 (CPU reference)
 void dequant_nvfp4_row_ref(const NVFP4Block* src, float* dst, int64_t n_elements);
+
+// Dequantize one Q8_0 row (34-byte blocks) to FP32.
+void dequant_q8_0_row_ref(const uint8_t* src, float* dst, int64_t n_elements);
+
+// Q8_0 expert, same SITU(beta, linear_beta) as the NVFP4 reference.
+// Dots accumulate one 32-element block at a time in fp32.
+int compute_single_expert_q8_0_ref(
+    const Q8_0ExpertBlob& blob,
+    const float* x,
+    int64_t n_embd,
+    int64_t n_ff_exp,
+    float act_beta,
+    float act_linear_beta,
+    float* out);
 
 // Compute one expert's output for one token (CPU reference)
 // Uses SITU activation: (beta * tanh(g/beta) * sigmoid(g)) * (linear_beta * tanh(u/linear_beta))
