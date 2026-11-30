@@ -930,9 +930,9 @@ int main() {
             // --serve protocol parity: prompt chunking (10 = 8 + 2), ERR without stray DONE, reset() between
             // requests, prefill-only GEN 0, clean QUIT, and helper vs non-helper token parity.
             const std::string serve_script =
-                "GEN 3 temperature=1.0 1,17,42,5,9,13,21,33,44,55\n"
+                "GEN 3 temperature=1.0 seed=12345 1,17,42,5,9,13,21,33,44,55\n"
                 "GEN 3 not_an_id\n"
-                "GEN 3 1,17,42,5,9,13,21,33,44,55\n"
+                "GEN 3 temperature=1.0 seed=12345 1,17,42,5,9,13,21,33,44,55\n"
                 "GEN 0 1,17\n"
                 "QUIT\n";
             const ProcessResult s_cpu = run_process_with_stdin(
@@ -975,12 +975,12 @@ int main() {
             const auto p_hlp = extract_serve_protocol(s_hlp.output);
             require(p_cpu.size() == 11, "unexpected serve protocol line count: " + s_cpu.output);
             require(p_cpu[0] == "READY 64", "missing READY 64");
-            require(p_cpu[4] == "DONE 3 10 stop", "unexpected first DONE: " + p_cpu[4]);
+            require(p_cpu[4] == "DONE 3 10 length", "unexpected first DONE: " + p_cpu[4]);
             require(p_cpu[5] == "ERR bad token ids", "expected ERR on bad token ids: " + p_cpu[5]);
             require(p_cpu[6] == p_cpu[1] && p_cpu[7] == p_cpu[2] && p_cpu[8] == p_cpu[3],
                     "serve reset() repeat request diverged");
-            require(p_cpu[9] == "DONE 3 10 stop", "unexpected second DONE: " + p_cpu[9]);
-            require(p_cpu[10] == "DONE 0 2 stop", "unexpected GEN 0 DONE: " + p_cpu[10]);
+            require(p_cpu[9] == "DONE 3 10 length", "unexpected second DONE: " + p_cpu[9]);
+            require(p_cpu[10] == "DONE 0 2 length", "unexpected GEN 0 DONE: " + p_cpu[10]);
             require(p_cpu == p_hlp, "serve CPU vs helper protocol/token mismatch:\nCPU:\n" + s_cpu.output +
                                         "\nHLP:\n" + s_hlp.output);
             std::printf("  ok %-34s tokens=[%s, %s, %s] (CPU == helper)\n", "serve_inkling2_parity",
