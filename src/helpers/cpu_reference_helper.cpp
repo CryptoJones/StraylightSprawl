@@ -12,6 +12,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/q8_1_host.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -206,9 +207,17 @@ Launch* launch_of(strata_helper_device* dev, int32_t slot) {
 
 int begin_impl(strata_helper_device* dev, Launch& s, const strata_helper_launch* L, char* err, size_t cap) {
     if (!dev || !L) return fail(err, cap, "cpu-reference: bad begin arguments");
-    if (L->n_entries < 0 || L->n_entries > dev->max_entries || L->n_tok <= 0 || L->n_tok > dev->max_tokens || !L->x)
+    if (L->n_entries < 0 || L->n_entries > dev->max_entries || L->n_tok <= 0 || L->n_tok > dev->max_tokens ||
+        (!L->x && !L->q8_x))
         return fail(err, cap, "cpu-reference: a launch outside the opened bounds");
-    std::memcpy(s.x.data(), L->x, (size_t) (L->n_tok * dev->n_embd) * sizeof(float));
+    const size_t q8_row = strata::kernels::q8_1_row_bytes(dev->n_embd);
+    if (L->q8_x) {
+        if (q8_row == 0 || L->q8_x_bytes != (int64_t) L->n_tok * (int64_t) q8_row)
+            return fail(err, cap, "cpu-reference: bad Q8_1 activation upload");
+        strata::kernels::dequant_q8_1_rows_host(L->q8_x, L->n_tok, dev->n_embd, s.x.data());
+    } else {
+        std::memcpy(s.x.data(), L->x, (size_t) (L->n_tok * dev->n_embd) * sizeof(float));
+    }
     if (dev->native) {
         if (L->gu_type != s.fmt_gu || L->d_type != s.fmt_d) {
             std::string why;
@@ -324,7 +333,7 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), "cpu-reference",
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
-    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE, w_begin_reduced,
+    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X, w_begin_reduced,
     kPipelineSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
 };
 }  // namespace

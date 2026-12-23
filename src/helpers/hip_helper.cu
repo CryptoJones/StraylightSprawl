@@ -16,6 +16,7 @@
 #include "strata/helper/strata_helper_abi.h"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/quantize_act.hpp"
+#include "strata/kernels/q8_1_host.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 
 #include <cuda_runtime.h>
@@ -81,6 +82,7 @@ struct strata_helper_device {
     struct LaunchSlot {
         cudaStream_t stream = nullptr;
         float* h_x = nullptr;                // pinned: max_tokens * n_embd
+        uint8_t* h_q8_x = nullptr;           // pinned: max_tokens * (n_embd / 32) * 36
         float* h_out = nullptr;              // pinned: max(max_entries, max_tokens) * n_embd
         float* d_x = nullptr;
         float* d_out = nullptr;
@@ -180,6 +182,7 @@ void release(strata_helper_device* d) {
             if (s.d_scratch) cudaFree(s.d_scratch);
             if (s.d_meta) cudaFree(s.d_meta);
             if (s.h_x) cudaFreeHost(s.h_x);
+            if (s.h_q8_x) cudaFreeHost(s.h_q8_x);
             if (s.h_out) cudaFreeHost(s.h_out);
             if (s.h_meta) cudaFreeHost(s.h_meta);
             for (cudaEvent_t& e : s.ev) if (e) cudaEventDestroy(e);
@@ -231,6 +234,7 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
         s.red_cap = red_cap;
         ok = check(cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking), "stream", err, cap) &&
              check(cudaHostAlloc((void**) &s.h_x, T * H * sizeof(float), cudaHostAllocPortable), "input staging", err, cap) &&
+             check(cudaHostAlloc((void**) &s.h_q8_x, T * (H / 32) * 36, cudaHostAllocPortable), "input q8_1 staging", err, cap) &&
              check(cudaHostAlloc((void**) &s.h_out, out_rows * H * sizeof(float), cudaHostAllocPortable), "result staging", err, cap) &&
              check(cudaHostAlloc(&s.h_meta, total_meta_bytes, cudaHostAllocPortable), "metadata staging", err, cap) &&
              check(cudaMalloc((void**) &s.d_x, T * H * sizeof(float)), "input", err, cap) &&
@@ -317,7 +321,7 @@ bool ensure_red_meta(strata_helper_device* d, LaunchSlot& s, int64_t nk, char* e
 
 int launch_grouped(strata_helper_device* d, LaunchSlot& s, const strata_helper_launch* L, const float* weights,
                    const int32_t* orig_row, int32_t k, bool reduced, char* err, size_t cap) {
-    if (!d || !L || !L->x || L->n_tok <= 0 || L->n_tok > d->max_tokens || L->n_entries < 0 || L->n_entries > d->max_entries ||
+    if (!d || !L || (!L->x && !L->q8_x) || L->n_tok <= 0 || L->n_tok > d->max_tokens || L->n_entries < 0 || L->n_entries > d->max_entries ||
         L->n_groups < 0 || L->n_groups > d->max_entries)
         return fail(err, cap, std::string(kBackend) + " worker: a launch outside the opened bounds");
     if (reduced && (k <= 0 || !weights || (L->n_entries > 0 && !orig_row)))
@@ -334,8 +338,13 @@ int launch_grouped(strata_helper_device* d, LaunchSlot& s, const strata_helper_l
     const size_t red_row_off = reduced ? align256((size_t) nk * sizeof(int32_t)) : 0;
     const size_t meta_copy_bytes = s.meta_bytes + (reduced ? red_row_off + (size_t) nk * sizeof(float) : 0);
     if (reduced && !ensure_red_meta(d, s, nk, err, cap)) return 1;
+    const size_t q8_row = strata::kernels::q8_1_row_bytes((int64_t) H);
+    const bool q8_upload = d->native && L->q8_x != nullptr;
+    if (q8_upload && (q8_row == 0 || L->q8_x_bytes != (int64_t) L->n_tok * (int64_t) q8_row))
+        return fail(err, cap, std::string(kBackend) + " worker: bad Q8_1 activation upload");
     const auto t_stage = std::chrono::steady_clock::now();
-    std::memcpy(s.h_x, L->x, (size_t) L->n_tok * H * sizeof(float));
+    if (q8_upload) std::memcpy(s.h_q8_x, L->q8_x, (size_t) L->q8_x_bytes);
+    else std::memcpy(s.h_x, L->x, (size_t) L->n_tok * H * sizeof(float));
     // The S2 grouped kernels keep at most GMAX = 8 entries of a group and drop the rest without a word
     // (s2_expert_grouped.cu); the engine never sends more (a verify window is <= 8 tokens), but a longer window
     // must not come back with stale rows, so an S2 group is cut into runs of 8 here, the same slot repeated.
@@ -384,12 +393,15 @@ int launch_grouped(strata_helper_device* d, LaunchSlot& s, const strata_helper_l
         s.timed_tok = (int32_t) L->n_tok;
         cudaEventRecord(s.ev[0], stream);
     }
-    if (!check(cudaMemcpyAsync(s.d_x, s.h_x, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyHostToDevice, stream), "copy input", err, cap) ||
+    const cudaError_t x_copy = q8_upload
+        ? cudaMemcpyAsync(s.d_q8, s.h_q8_x, (size_t) L->q8_x_bytes, cudaMemcpyHostToDevice, stream)
+        : cudaMemcpyAsync(s.d_x, s.h_x, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyHostToDevice, stream);
+    if (!check(x_copy, "copy input", err, cap) ||
         !check(cudaMemcpyAsync(s.d_meta, s.h_meta, meta_copy_bytes, cudaMemcpyHostToDevice, stream), "copy group metadata", err, cap))
         return 1;
     if (d->timing) cudaEventRecord(s.ev[1], stream);
     if (d->native) {
-        strata::kernels::quantize_q8_1_rows(s.d_x, L->n_tok, (int64_t) H, s.d_q8, stream);
+        if (!q8_upload) strata::kernels::quantize_q8_1_rows(s.d_x, L->n_tok, (int64_t) H, s.d_q8, stream);
         auto lay = strata::kernels::native_expert_layout(L->gu_type, L->d_type, d->n_embd, d->n_ff);
         strata::kernels::native_expert_grouped(lay, s.dm.ptr, s.dm.start, s.dm.count, s.dm.dst, s.dm.tok,
                                                n_groups, (int64_t) L->n_entries, s.d_q8, s.d_scratch, s.d_out, stream);
@@ -488,7 +500,7 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), kBackend,
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
-    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE, w_begin_reduced,
+    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X, w_begin_reduced,
     strata_helper_device::kSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
 };
 }  // namespace

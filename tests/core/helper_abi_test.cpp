@@ -4,7 +4,9 @@
 // them with known bytes, verifies through the worker's own compare, reads them back, and checks the slot table.
 // A launch with real experts is the engine's end-to-end check (bit-identical tokens with the worker enabled).
 #include "strata/core/foreign_experts.hpp"
+#include "strata/kernels/q8_1_host.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +44,7 @@ int main(int argc, char** argv) {
     check((lib->caps() & STRATA_HELPER_CAP_PIPELINE) != 0 && lib->begin_slot_fn() != nullptr &&
           lib->begin_reduced_slot_fn() != nullptr && lib->finish_slot_fn() != nullptr,
           "cpu-reference CAP_PIPELINE and slot functions populated");
+    check((lib->caps() & STRATA_HELPER_CAP_Q8_1_X) != 0, "cpu-reference CAP_Q8_1_X");
     check(api.device_count() == 1, "one device");
     double free_gib = 0;
     check(strata::core::ForeignExperts::preflight(*lib, 0, free_gib, err), "preflight device 0");
@@ -175,6 +178,27 @@ int main(int argc, char** argv) {
                   "finish_slot 1 unreduced");
             check(slot1 != nullptr && std::memcmp(slot1, unreduced.data(), unreduced.size() * sizeof(float)) == 0,
                   "slot 1's unreduced rows match slot 0's oracle rows");
+
+            // Q8_1 activation upload: the worker dequantizes the host blocks instead of copying FP32 x.
+            std::vector<uint8_t> q8_x((size_t) kNTok * strata::kernels::q8_1_row_bytes(kH));
+            strata::kernels::quantize_q8_1_rows_host(x.data(), kNTok, kH, q8_x.data());
+            strata_helper_launch q8_la = la;
+            q8_la.q8_x = q8_x.data();
+            q8_la.q8_x_bytes = (int64_t) q8_x.size();
+            check(api.begin(rdev, &q8_la, buf, sizeof buf) == 0, "begin with Q8_1 x upload");
+            const float* q8_rows = nullptr;
+            check(api.finish(rdev, &q8_rows, buf, sizeof buf) == 0 && q8_rows != nullptr,
+                  "finish after Q8_1 x upload");
+            double diff2 = 0.0, ref2 = 0.0;
+            if (q8_rows) {
+                for (size_t i = 0; i < unreduced.size(); ++i) {
+                    diff2 += (double) (q8_rows[i] - unreduced[i]) * (q8_rows[i] - unreduced[i]);
+                    ref2 += (double) unreduced[i] * unreduced[i];
+                }
+            }
+            const double q8_l2 = std::sqrt(diff2 / (ref2 > 0.0 ? ref2 : 1.0));
+            std::fprintf(stderr, "Q8_1 upload vs FP32 rows L2=%.6f\n", q8_l2);
+            check(q8_rows != nullptr && q8_l2 < 0.02, "Q8_1 upload rows near FP32 oracle");
 
             // Zero-entry reduced launch must return zeroed n_tok * n_embd floats.
             strata_helper_launch empty_la = la;

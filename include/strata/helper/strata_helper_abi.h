@@ -33,6 +33,9 @@ extern "C" {
 #define STRATA_HELPER_ENTRY_SYMBOL "strata_helper_api_v1"
 #define STRATA_HELPER_CAP_REDUCE 1u
 #define STRATA_HELPER_CAP_PIPELINE 2u
+#define STRATA_HELPER_CAP_Q8_1_X 4u
+#define STRATA_HELPER_CAP_USED_PREFIX 8u
+#define STRATA_HELPER_CAP_ASYNC_FILL 16u
 
 /* One open device of one worker: opaque to the engine. */
 typedef struct strata_helper_device strata_helper_device;
@@ -63,6 +66,13 @@ typedef struct strata_helper_launch {
     /* the layer's native format (ignored when the open was not native) */
     int32_t gu_type;             /* ggml type of gate/up */
     int32_t d_type;              /* ggml type of down */
+    /* Optional tail (STRATA_HELPER_CAP_Q8_1_X): ggml block_q8_1 activation rows,
+     * n_tok * (n_embd / 32) * 36 bytes.  A worker that advertises the cap uses
+     * these bytes for its H2D upload instead of quantizing `x` on the device;
+     * `x` remains valid for workers that keep the FP32 staging path.  Older
+     * workers read only the fields above and ignore this tail. */
+    const uint8_t* q8_x;
+    int64_t q8_x_bytes;
 } strata_helper_launch;
 
 /* Every function returns 0 on success; otherwise a non-zero code and a NUL-terminated message in err (cap bytes). */

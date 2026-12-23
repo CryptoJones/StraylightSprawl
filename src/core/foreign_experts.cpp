@@ -3,6 +3,7 @@
 #include "strata/core/remote_expert_opt.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/q8_1_host.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -155,6 +156,8 @@ void ForeignExperts::close() {
     n_embd_ = n_ff_ = max_tokens_ = k_ = cap_ = 0;
     gu_types_.clear();
     d_types_.clear();
+    q8_x_.clear();
+    q8_row_bytes_ = 0;
     owned_.clear(); primary_owned_.clear(); primary_res_.clear();
     primary_layers_ = primary_experts_ = primary_resident_ = primary_hits_ = 0;
     group_of_.clear(); group_id_.clear(); slot_.clear(); start_.clear(); tok_.clear();
@@ -260,6 +263,9 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
     tok_.reserve((size_t) cap_); original_row_.reserve((size_t) cap_);
     computed_ = launched_layers_ = 0;
     returned_bytes_ = full_row_bytes_ = 0;
+    uploaded_bytes_ = full_x_bytes_ = 0;
+    q8_row_bytes_ = (n_embd_ % 32 == 0) ? (int64_t) strata::kernels::q8_1_row_bytes(n_embd_) : 0;
+    if (q8_row_bytes_ > 0) q8_x_.resize((size_t) max_tokens_ * (size_t) q8_row_bytes_);
     return true;
 }
 
@@ -377,6 +383,9 @@ bool ForeignExperts::open_custom(
     original_row_.reserve((size_t) cap_);
     computed_ = launched_layers_ = 0;
     returned_bytes_ = full_row_bytes_ = 0;
+    uploaded_bytes_ = full_x_bytes_ = 0;
+    q8_row_bytes_ = (n_embd_ % 32 == 0) ? (int64_t) strata::kernels::q8_1_row_bytes(n_embd_) : 0;
+    if (q8_row_bytes_ > 0) q8_x_.resize((size_t) max_tokens_ * (size_t) q8_row_bytes_);
     return true;
 }
 
@@ -509,6 +518,16 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
     launch.layer = layer;
     launch.n_tok = n_tok;
     launch.x = x;
+    const bool q8_upload = (lib_->caps() & STRATA_HELPER_CAP_Q8_1_X) != 0 && native_ && q8_row_bytes_ > 0;
+    if (q8_upload) {
+        strata::kernels::quantize_q8_1_rows_host(x, n_tok, n_embd_, q8_x_.data());
+        launch.q8_x = q8_x_.data();
+        launch.q8_x_bytes = n_tok * q8_row_bytes_;
+        uploaded_bytes_ += (uint64_t) launch.q8_x_bytes;
+    } else {
+        uploaded_bytes_ += (uint64_t) n_tok * (uint64_t) n_embd_ * sizeof(float);
+    }
+    full_x_bytes_ += (uint64_t) n_tok * (uint64_t) n_embd_ * sizeof(float);
     launch.n_groups = (int32_t) group_id_.size();
     launch.slot = slot_.data();
     launch.start = start_.data();

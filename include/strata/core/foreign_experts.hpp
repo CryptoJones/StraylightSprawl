@@ -163,6 +163,8 @@ public:
     double gib() const override;
     uint64_t returned_bytes() const override { return returned_bytes_; }
     uint64_t full_row_bytes() const override { return full_row_bytes_; }
+    uint64_t uploaded_bytes() const override { return uploaded_bytes_; }
+    uint64_t full_x_bytes() const override { return full_x_bytes_; }
     double ms_begin() const override { return ms_begin_; }
     double ms_wait() const override { return ms_wait_; }
     bool copy_cached_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n,
@@ -211,6 +213,9 @@ private:
     std::vector<int32_t> d_types_;
     int64_t computed_ = 0, launched_layers_ = 0;
     uint64_t returned_bytes_ = 0, full_row_bytes_ = 0;
+    uint64_t uploaded_bytes_ = 0, full_x_bytes_ = 0;
+    std::vector<uint8_t> q8_x_;
+    int64_t q8_row_bytes_ = 0;
     double ms_begin_ = 0, ms_wait_ = 0;
     char errbuf_[512] = {};
     std::mutex read_mu_;
