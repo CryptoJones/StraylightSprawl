@@ -93,7 +93,18 @@ std::unique_ptr<HelperWorkerLibrary> HelperWorkerLibrary::load(const std::string
         lib->begin_reduced_slot_ = api->begin_reduced_slot;
     if (api->struct_size >= offsetof(strata_helper_api, finish_slot) + sizeof(api->finish_slot))
         lib->finish_slot_ = api->finish_slot;
+    if (api->struct_size >= offsetof(strata_helper_api, device_pci_bus_id) + sizeof(api->device_pci_bus_id))
+        lib->device_pci_bus_id_ = api->device_pci_bus_id;
     return lib;
+}
+
+bool HelperWorkerLibrary::device_pci_bus_id(int device, std::string& bus_id) const {
+    bus_id.clear();
+    if (!device_pci_bus_id_) return false;
+    char buf[64] = {};
+    if (device_pci_bus_id_(device, buf, sizeof buf) != 0 || buf[0] == '\0') return false;
+    bus_id = buf;
+    return true;
 }
 
 // ---------------------------------------------------------------- HelperSlotTable

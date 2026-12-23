@@ -133,6 +133,9 @@ typedef struct strata_helper_api {
                               char* err, size_t cap);
     int (*finish_slot)(strata_helper_device* dev, int32_t slot, const float** rows,
                        char* err, size_t cap);
+
+    /* Optional v1 tail: PCI bus ID string (`dddd:bb:dd.f`), non-zero when no PCIe device applies. */
+    int (*device_pci_bus_id)(int device, char* bus_id, size_t cap);
 } strata_helper_api;
 
 /* The one exported symbol of a worker library. */

@@ -2,6 +2,16 @@
 
 Mirrors the open items in the [Issues tab](https://github.com/CryptoJones/StraylightSprawl/issues). Keep the two in sync.
 
+## [#25] feat(hetero): link-cost-aware hetero defaults — disjoint-adapt, tail-skip, pcie_frac from helper bridge (P5)
+
+**Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/25 · **Status:** open (fixed by this PR; CPU verified, GPU A/B parked) · **Found:** 2026-12-23 on ronin28 (RTX 4060 8 GB + Radeon Pro W5700 8 GB over TB3).
+
+Makes heterogeneous multi-GPU/helper runs choose defaults automatically without hand-tuned flags:
+1. **Helper upstream bridge `pcie_frac`:** Queries PCI bus IDs (`cudaDeviceGetPCIBusId` / optional v1 ABI tail `device_pci_bus_id` in `strata_helper_api`) and inspects upstream sysfs PCIe bridge chains via `strata::program::decode_defaults`, recognizing Thunderbolt/USB4 virtual `2.5 GT/s` bridge artifacts (`~2.75 GB/s` TB3 ceiling -> `~0.14` under `/20`) and capping both startup `pcie_frac` and `PcieAuto` while leaving `STRATA_PCIE_FRAC_DEFAULT=old` and explicit `--pcie-frac` untouched.
+2. **Helper-aware tail-skip (`src/core/expert_source.cpp`):** Enables `STRATA_ROUTE_TAIL_SKIP` when helper tiers are active (`remote_count > 0`) by skipping only unheld CPU-missed tail experts (`!helper_holds(e)`) while never skipping experts resident in primary or helper VRAM, and accounting combined primary+helper coverage in the `#1884` residency gate.
+3. **`--vram-elastic` with helpers (`src/program/generate.cpp`):** Removes the helper exclusion so CUDA0 (and any layer-split stages) can resize physical segments while helper caches remain fixed on their own GPUs, and excludes helper-held experts from `VRAM` grow fallback refills.
+4. **Auto `disjoint-adapt` & link-cost placement:** Defaults `STRATA_DISJOINT_ADAPT` to ON (`=0` opt-out; disabled by default under `--helper-shadow` to preserve single-GPU identity) in both `generate.cpp` and `InklingSession::adapt_primary_cache`, and adds `--expert-cache-remote-placement auto` (default for multi-helper) selecting `"layer"` behind USB4/TB or `< 10 GB/s` links and `"stripe"` on fast links.
+
 ## [#24] perf(hetero): transfer hygiene — meta prefix, q8_1 x upload, pinned async fills (P3)
 
 **Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/24 · **Status:** resolved (fixed by PR #27; GPU A/B parked) · **Found:** 2026-12-23 on ronin28 (RTX 4060 Laptop 8 GB + Radeon Pro W5700 8 GB gfx1010 over Thunderbolt 3).

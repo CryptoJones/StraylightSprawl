@@ -512,6 +512,7 @@ struct Options {
     bool helper_shadow = false;
     bool remote_expert_opt = false; ///< optional optimization of the existing remote-expert decode path
     std::string expert_cache_remote_placement = "stripe"; ///< stripe experts or assign complete layers to CUDA1..3
+    bool expert_cache_remote_placement_explicit = false;
     bool expert_cache_cpu_order = false;
     /// **R4.2g.  ROUND 328 MEASURED THAT THE GLOBAL ADMISSION POLICY CANNOT WORK, AND THIS IS THE FIX.**
     /// The default policy hands out slots in arrival order from one counter shared by all 48 layers, so the
@@ -623,6 +624,9 @@ struct Options {
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
     bool pcie_frac_auto = false;     ///< CUDA single-GPU serve, no --pcie-frac: the share is refined in the first decode windows (PcieAuto)
     double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for PcieAuto)
+    double helper_pcie_max = -1.0;   ///< P5: cap from helper upstream PCIe/TB bridge (> 0 when constrained)
+    double helper_bridge_gbps = -1.0;
+    bool helper_bridge_usb4_tb = false;
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
@@ -941,8 +945,8 @@ void usage() {
                  "  --helper-shadow        the worker takes only rows the CPU pool would compute (experts after\n"
                  "                       CUDA1..3's, no say in the PCIe plan): byte-identity checks of a worker\n"
                  "  --remote-expert-opt   enable remote-expert decode optimizations (serve mode)\n"
-                 "  --expert-cache-remote-placement stripe|layer  distribute expert ranks or whole\n"
-                 "                       layers across CUDA1..3 (default: stripe)\n"
+                 "  --expert-cache-remote-placement stripe|layer|auto  distribute expert ranks or whole\n"
+                 "                       layers across CUDA1..3 (default: auto — layer on constrained/USB4/TB links, else stripe)\n"
                  "  --peer-device N      a second GPU as an adaptive expert-cache tier (rows over P2P; it also\n"
                  "                       computes its experts' prompt rows).  Not with --layer-split or\n"
                  "                       --expert-cache-device1..3.  Default output unchanged without it.\n"
@@ -1916,6 +1920,7 @@ struct PcieAuto {
     static constexpr double kPoolFactor = 1.85;
     bool on = false;
     double link_gbps = 0.0, blob_bytes = 0.0;
+    double max_frac = 0.60;
     double mark_ms = 0.0;
     int64_t mark_jobs = 0;
     double acc_ms = 0.0;
@@ -1941,7 +1946,8 @@ struct PcieAuto {
         if (++updates >= 3) on = false;
         if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
         const double r = blob_bytes / (tc * 1e-6) / 1e9;
-        const double f = std::min(0.60, std::max(0.10, std::round(link_gbps / (link_gbps + kPoolFactor * r) * 20.0) / 20.0));
+        const double min_f = std::min(0.10, max_frac);
+        const double f = std::min(max_frac, std::max(min_f, std::round(link_gbps / (link_gbps + kPoolFactor * r) * 20.0) / 20.0));
         *tc_us = tc;
         *rate = r;
         return std::fabs(f - cur) < 0.025 ? -1.0 : f;
@@ -2648,8 +2654,10 @@ int main(int argc, char** argv) {
             o.expert_cache_remote[r] = v == "auto" ? std::numeric_limits<int>::max() : std::atoi(v.c_str());
         }
         else if (a == "--remote-expert-opt") o.remote_expert_opt = true;
-        else if (a == "--expert-cache-remote-placement")
+        else if (a == "--expert-cache-remote-placement") {
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
+            o.expert_cache_remote_placement_explicit = true;
+        }
         else if (a == "--helper-worker") o.helper_worker = next("--helper-worker");
         else if (a == "--helper-shadow") o.helper_shadow = true;
         else if (a == "--helper-device") o.helper_device = std::atoi(next("--helper-device"));
@@ -3346,8 +3354,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --helper-device and --expert-cache-helper must not be negative\n");
         return 2;
     }
-    if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
-        std::fprintf(stderr, "strata generate: --expert-cache-remote-placement must be stripe or layer\n");
+    if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer" &&
+        o.expert_cache_remote_placement != "auto") {
+        std::fprintf(stderr, "strata generate: --expert-cache-remote-placement must be stripe, layer or auto\n");
         return 2;
     }
     if (o.remote_expert_opt && !o.serve) {
@@ -3521,6 +3530,31 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: helper worker %s (%s): device %d ready, %.2f GiB free\n",
                      o.helper_worker.c_str(), helper_lib->backend().c_str(), o.helper_device, free_gib);
     }
+    // P5 (#25): read upstream PCIe bridge limits for active non-shadow helpers so constrained interconnects
+    // (such as TB3/USB4 ~2.75 GB/s eGPU docks or x1/x4 risers) steer pcie_frac and multi-helper placement.
+    {
+        auto record_bridge = [&](const std::string& label, const std::string& bdf) {
+            const auto info = strata::program::decode_defaults::read_pcie_chain_sysfs(bdf);
+            if (!(info.gbps > 0.0)) return;
+            o.helper_bridge_gbps = o.helper_bridge_gbps > 0.0 ? std::min(o.helper_bridge_gbps, info.gbps) : info.gbps;
+            o.helper_bridge_usb4_tb = o.helper_bridge_usb4_tb || info.usb4_or_tb;
+            std::fprintf(stderr, "strata generate: helper upstream bridge (%s, %s): %.2f GB/s%s\n",
+                         label.c_str(), strata::program::decode_defaults::normalize_pci_bus_id(bdf).c_str(),
+                         info.gbps, info.usb4_or_tb ? " (USB4/Thunderbolt tunnel)" : "");
+        };
+        for (int r = 0; r < 3; ++r) {
+            if (o.expert_cache_remote[(size_t) r] <= 0) continue;
+            char bdf[64] = {};
+            if (cudaDeviceGetPCIBusId(bdf, (int) sizeof bdf, remote_dev[r]) == cudaSuccess && bdf[0] != '\0')
+                record_bridge("CUDA" + std::to_string(remote_dev[r]), bdf);
+            else
+                (void) cudaGetLastError();
+        }
+        if (foreign_helper && !o.helper_shadow && helper_lib) {
+            std::string bdf;
+            if (helper_lib->device_pci_bus_id(o.helper_device, bdf)) record_bridge(helper_label, bdf);
+        }
+    }
     // plan v0.3 P6: the PCIe share of the missed experts, measured per kind of pack (the paper, finding on PCIe).
     // PR #44: a x8 link carries half of what the native default assumes - the GPU's SMs read that share over the
     // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
@@ -3562,6 +3596,16 @@ int main(int argc, char** argv) {
         } else {
             o.pcie_frac = base;
             std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
+        }
+        const double bridged = strata::program::decode_defaults::apply_helper_pcie_bridge(
+            o.pcie_frac, o.helper_bridge_gbps, base, !pf_old);
+        if (!pf_old && o.helper_bridge_gbps > 0.0) {
+            o.helper_pcie_max = strata::program::decode_defaults::helper_pcie_frac_cap(o.helper_bridge_gbps, base);
+            if (bridged < o.pcie_frac) {
+                std::fprintf(stderr, "strata generate: helper bridge cap (%.2f GB/s%s) -> pcie_frac %.2f (was %.2f)\n",
+                             o.helper_bridge_gbps, o.helper_bridge_usb4_tb ? ", TB/USB4" : "", bridged, o.pcie_frac);
+                o.pcie_frac = bridged;
+            }
         }
     }
     // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
@@ -5911,21 +5955,24 @@ int main(int argc, char** argv) {
     }
     // #533: --vram-elastic: the caches in physical segments (the VRAM command resizes them between requests).  With
     // a layer split EVERY cache is segmented - CUDA0's and each stage's - and the command takes one reserve per GPU.
-    // No helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
+    // Helper caches on other GPUs stay fixed and no longer prevent CUDA0/stage segmentation (#25).
     if (o.vram_elastic) {
-        const char* why = !o.serve ? "it works between requests of --serve"
-                        : (std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
-                                       [](int n) { return n > 0; }) || foreign_helper) ? "the helper caches on other GPUs"
-                        : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
 #if defined(STRATA_USE_HIP)
-        if (why == nullptr) why = "it is NVIDIA-only for now";
+        constexpr bool kHipBuild = true;
+#else
+        constexpr bool kHipBuild = false;
 #endif
+        const char* why = strata::program::decode_defaults::vram_elastic_disable_reason(
+            o.serve, o.vram_segment_mib, kHipBuild);
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
             o.vram_elastic = false;
         } else {
             xcache.set_segment_bytes(o.vram_segment_mib << 20);
             for (auto& st : stages) st->cache.set_segment_bytes(o.vram_segment_mib << 20);
+            if (cuda_remote_caches || foreign_helper)
+                std::fprintf(stderr, "strata generate: --vram-elastic is ON (%lld MiB segments on primary%s; helper caches stay fixed)\n",
+                             (long long) o.vram_segment_mib, stages.empty() ? "" : "+stages");
         }
     }
     if (o.expert_cache > 0) {
@@ -6404,6 +6451,9 @@ int main(int argc, char** argv) {
         if (buckets.empty()) {
             // only the shadow worker: it takes the ranked list itself
         } else if (multi_remote) {
+            o.expert_cache_remote_placement = strata::program::decode_defaults::choose_remote_placement(
+                o.expert_cache_remote_placement_explicit, o.expert_cache_remote_placement,
+                o.helper_bridge_gbps, o.helper_bridge_usb4_tb);
             // Either stripe experts for parallel GPU work, or give each layer one
             // secondary GPU to reduce switches and transfers over shared USB4.
             std::vector<uint8_t> assigned((size_t) g.n_layers * (size_t) g.n_expert, 0);
@@ -6434,9 +6484,11 @@ int main(int argc, char** argv) {
                 by_device[(size_t) buckets[(size_t) target]].push_back(pair);
                 next = (target + 1) % devices;
             }
-            std::fprintf(stderr, "strata generate: remote ranks %s across %d helper devices%s\n",
+            std::fprintf(stderr, "strata generate: remote ranks %s across %d helper devices%s%s\n",
                          o.expert_cache_remote_placement == "layer" ? "grouped by layer" : "striped", devices,
-                         foreign_helper ? " (the last one the worker's)" : "");
+                         foreign_helper ? " (the last one the worker's)" : "",
+                         !o.expert_cache_remote_placement_explicit || o.expert_cache_remote_placement == "auto"
+                             ? " (auto)" : "");
         } else {
             by_device[(size_t) buckets[0]] = std::move(ranked);
         }
@@ -6497,10 +6549,10 @@ int main(int argc, char** argv) {
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
-    // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
-    // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
-    // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
-    const bool disjoint_adapt = [] { const char* v = std::getenv("STRATA_DISJOINT_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
+    // P5 (#25, #731/#854): leave experts already held by a helper GPU out of primary adaptive promotion by default
+    // (STRATA_DISJOINT_ADAPT=0 opts out; disabled automatically when --helper-shadow keeps single-GPU identity).
+    const bool disjoint_adapt = strata::program::decode_defaults::disjoint_adapt_default_ok(
+        std::getenv("STRATA_DISJOINT_ADAPT"), o.helper_shadow);
     auto helper_holds = [&](int64_t l, int32_t e) -> bool {
         if (!disjoint_adapt) return false;
         for (int r = 0; r < drive.d.remote_count; ++r)
@@ -9683,13 +9735,21 @@ int main(int argc, char** argv) {
         // a verify window routes at rank 7 or lower is neither copied nor computed (answers differ slightly from 0.1.41,
         // KL ~0.003-0.006; docs/DETAILS.md).  =0 restores 0.1.41's bytes.  Nothing to do, so no default and no line, when every
         // expert is in VRAM; off with --batch slots (a window then mixes requests, and one request's skip would depend on
-        // another's tokens) and, as in the dispatch, with a peer or helper GPU.  A layer split is fine: each stage skips by itself.
+        // another's tokens) or with a peer GPU.  Helper-held experts are skipped cleanly by tail-skip (#25) unless combined
+        // primary+helper VRAM already covers nearly every expert.  A layer split is fine: each stage skips by itself.
         {
             const char* tse = std::getenv("STRATA_ROUTE_TAIL_SKIP");
             // #1884: with nearly every expert in the GPU cache (V100 32 GB, Coder IQ1_M: 94.8% of the experts, 99.9% decode hits) the few
             // misses are cheap and the skip costs more draft acceptance (70.1% -> 68.2%) than it saves: -1..2% decode.  No default then.
             size_t cached_experts = 0;
-            for (int32_t r : host_res) cached_experts += r >= 0 ? 1 : 0;
+            for (int64_t i = 0; i < (int64_t) host_res.size(); ++i) {
+                if (host_res[(size_t) i] >= 0) { ++cached_experts; continue; }
+                const int64_t l = g.n_expert > 0 ? i / g.n_expert : 0;
+                const int32_t e = g.n_expert > 0 ? (int32_t) (i % g.n_expert) : 0;
+                for (int r = 0; r < drive.d.remote_count; ++r) {
+                    if (drive.d.remote[r]->holds(l, e)) { ++cached_experts; break; }
+                }
+            }
             // (STRATA_TAIL_SKIP_MAX_CACHED=<percent>, default 90, moves the line; 101 = never).  0.1.43: 60 on a HIP layer split, where
             // 2x R9700 (5 pairs, skip on vs off): Q2_0 story -6.2% at 70% cached, -1.8% at 60%; IQ3_S +6..15% at 44-52%, about 0 at 60%.
 #if defined(STRATA_USE_HIP)
@@ -9726,6 +9786,7 @@ int main(int argc, char** argv) {
             pcie_auto.on = true;
             pcie_auto.link_gbps = o.pcie_probe_gbps;
             pcie_auto.blob_bytes = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
+            if (o.helper_pcie_max > 0.0) pcie_auto.max_frac = std::min(pcie_auto.max_frac, o.helper_pcie_max);
         }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
@@ -10724,7 +10785,8 @@ int main(int argc, char** argv) {
                             float best = -1.0f;
                             for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                                 const size_t j = (size_t) (layer * g.n_expert + ex);
-                                if (host_res[j] >= 0) continue;
+                                if (host_res[j] >= 0 || (peer.valid() && peer.has(layer, ex)) ||
+                                    (remote_opt && remote_opt->owns(layer, ex)) || helper_holds(layer, ex)) continue;
                                 const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                                 if (u > best) { best = u; pick = (int64_t) j; }
                             }

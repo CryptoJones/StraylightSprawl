@@ -352,6 +352,7 @@ const strata_helper_api kApi = {
     STRATA_HELPER_CAP_USED_PREFIX | STRATA_HELPER_CAP_ASYNC_FILL,
     w_begin_reduced,
     kPipelineSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
+    nullptr,
 };
 }  // namespace
 
