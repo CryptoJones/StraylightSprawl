@@ -4,13 +4,15 @@ Mirrors the open items in the [Issues tab](https://github.com/CryptoJones/Strayl
 
 ## [#25] feat(hetero): link-cost-aware hetero defaults — disjoint-adapt, tail-skip, pcie_frac from helper bridge (P5)
 
-**Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/25 · **Status:** open (fixed by this PR; CPU verified, GPU A/B parked) · **Found:** 2026-12-23 on ronin28 (RTX 4060 8 GB + Radeon Pro W5700 8 GB over TB3).
+**Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/25 · **Status:** resolved (fixed by PR #26) · **Found:** 2026-12-23 on ronin28 (RTX 4060 8 GB + Radeon Pro W5700 8 GB over TB3).
 
 Makes heterogeneous multi-GPU/helper runs choose defaults automatically without hand-tuned flags:
 1. **Helper upstream bridge `pcie_frac`:** Queries PCI bus IDs (`cudaDeviceGetPCIBusId` / optional v1 ABI tail `device_pci_bus_id` in `strata_helper_api`) and inspects upstream sysfs PCIe bridge chains via `strata::program::decode_defaults`, recognizing Thunderbolt/USB4 virtual `2.5 GT/s` bridge artifacts (`~2.75 GB/s` TB3 ceiling -> `~0.14` under `/20`) and capping both startup `pcie_frac` and `PcieAuto` while leaving `STRATA_PCIE_FRAC_DEFAULT=old` and explicit `--pcie-frac` untouched.
 2. **Helper-aware tail-skip (`src/core/expert_source.cpp`):** Enables `STRATA_ROUTE_TAIL_SKIP` when helper tiers are active (`remote_count > 0`) by skipping only unheld CPU-missed tail experts (`!helper_holds(e)`) while never skipping experts resident in primary or helper VRAM, and accounting combined primary+helper coverage in the `#1884` residency gate.
 3. **`--vram-elastic` with helpers (`src/program/generate.cpp`):** Removes the helper exclusion so CUDA0 (and any layer-split stages) can resize physical segments while helper caches remain fixed on their own GPUs, and excludes helper-held experts from `VRAM` grow fallback refills.
 4. **Auto `disjoint-adapt` & link-cost placement:** Defaults `STRATA_DISJOINT_ADAPT` to ON (`=0` opt-out; disabled by default under `--helper-shadow` to preserve single-GPU identity) in both `generate.cpp` and `InklingSession::adapt_primary_cache`, and adds `--expert-cache-remote-placement auto` (default for multi-helper) selecting `"layer"` behind USB4/TB or `< 10 GB/s` links and `"stripe"` on fast links.
+
+**Measured:** Rebased onto `088b10ed7` (`PR #27`): CPU `ctest` (`46 passed`, `expert_multi_test` skipped — no AVX-512, `0 failed`), CUDA `sm_89` compile + `CUDA_VISIBLE_DEVICES=""` CPU-mode tests (`6/6` incl. `resident_foreign_helper_test`), and `gfx1010` HIP compile (`STRATA_RDNA1_SDWA_DOT=ON`) of `strata`, `strata_helper_hip`, `strata_helper_inkling2_hip`, `inkling2_hip_helper_parity`, `hip_intrinsics`, `decode_defaults_test`, and `helper_abi_test` (`2/2` passed). Paired W5700 A/B (`results/p5-ab`, Inkling-2-Mini-UD-Q4_K_XL, same-session `2+2` reps, 128-token temp-0): 128/128 token parity across all 8 runs; `N=1024` decode `3.445 -> 3.575 tok/s` (`+3.77%`), `N=1600` decode `4.88 -> 4.755 tok/s` (`-2.56%`, inside day drift).
 
 ## [#24] perf(hetero): transfer hygiene — meta prefix, q8_1 x upload, pinned async fills (P3)
 
