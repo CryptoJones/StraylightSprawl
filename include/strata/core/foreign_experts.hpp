@@ -116,6 +116,8 @@ public:
 
     /// Create the worker device's context before the engine's host arena is registered; reports free GiB.
     static bool preflight(const HelperWorkerLibrary& lib, int device, double& free_gib, std::string& err);
+    /// STRATA_HELPER_VERIFY_SLOT=1 turns the startup slot read-back on; default off behind a slow link.
+    static bool verify_slot_enabled();
 
     /// Fill the worker's device `device` with up to `slots` of `ranked` that neither the primary cache holds
     /// nor `claimed` marks (or as many as fit, `auto_size`), from `source`'s blobs.  Marks what it took in

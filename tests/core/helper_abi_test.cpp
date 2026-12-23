@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -51,6 +52,15 @@ int main(int argc, char** argv) {
     double free_gib = 0;
     check(strata::core::ForeignExperts::preflight(*lib, 0, free_gib, err), "preflight device 0");
     check(!strata::core::ForeignExperts::preflight(*lib, 7, free_gib, err), "preflight refuses device 7");
+#if !defined(_WIN32)
+    unsetenv("STRATA_HELPER_VERIFY_SLOT");
+    check(!strata::core::ForeignExperts::verify_slot_enabled(), "verify_slot off by default");
+    setenv("STRATA_HELPER_VERIFY_SLOT", "1", 1);
+    check(strata::core::ForeignExperts::verify_slot_enabled(), "verify_slot enabled by debug flag");
+    setenv("STRATA_HELPER_VERIFY_SLOT", "0", 1);
+    check(!strata::core::ForeignExperts::verify_slot_enabled(), "verify_slot stays off for 0");
+    unsetenv("STRATA_HELPER_VERIFY_SLOT");
+#endif
 
     // open three slots of different sizes, as a native pack's layers would ask
     const std::vector<int64_t> sizes{4096, 8192, 4096};

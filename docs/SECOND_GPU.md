@@ -208,6 +208,12 @@ table or result buffer. `STRATA_HELPER_CAP_ASYNC_FILL` means `fill_slot()` stage
 slot blobs into pinned memory and queues them on a fill stream; the verify,
 read and launch calls drain that stream before they touch the arena.
 
+The startup `verify_slot()` read-back is diagnostic, so it is off by default:
+set `STRATA_HELPER_VERIFY_SLOT=1` to keep the byte-for-byte check when bringing
+up a new worker. It reads one whole slot back from the helper, which is exactly
+the traffic the hygiene path avoids on a TB3 link. The CPU ABI test exercises
+the flag's default, on and off states.
+
 `--stats` prints both the returned/full-row D2H counters and the
 uploaded/full-x H2D counters so each commit can be A/B'd separately once the
 helper GPU is free.

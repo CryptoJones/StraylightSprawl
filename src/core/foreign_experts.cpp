@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(_WIN32)
@@ -19,12 +20,19 @@
 
 namespace strata::core {
 namespace {
+bool env_flag(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] == '1';
+}
+
 std::string trimmed(const char* buf) {
     std::string s(buf);
     while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
     return s;
 }
 }  // namespace
+
+bool ForeignExperts::verify_slot_enabled() { return env_flag("STRATA_HELPER_VERIFY_SLOT"); }
 
 // ---------------------------------------------------------------- HelperWorkerLibrary
 HelperWorkerLibrary::~HelperWorkerLibrary() {
@@ -251,8 +259,9 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
     }
     // The only thing that says the worker holds the bytes it was given: read the first slot back.
     const auto& first = selected.front();
-    if (call_failed(api.verify_slot(dev_, table_.slot_of(first.first, first.second), source.blob(first.first, first.second),
-                                    (int64_t) lay.blob_bytes(first.first), errbuf_, sizeof errbuf_), "verify", err)) {
+    if (verify_slot_enabled() &&
+        call_failed(api.verify_slot(dev_, table_.slot_of(first.first, first.second), source.blob(first.first, first.second),
+                                   (int64_t) lay.blob_bytes(first.first), errbuf_, sizeof errbuf_), "verify", err)) {
         close(); return false;
     }
     for (const auto& pair : selected) claimed[(size_t) pair.first * (size_t) experts + (size_t) pair.second] = 1;
@@ -366,8 +375,9 @@ bool ForeignExperts::open_custom(
         if (idx == 0) first_stage = stage;
     }
     const auto& first = slots.front();
-    if (call_failed(api.verify_slot(dev_, table_.slot_of(first.layer, first.expert), first_stage.data(), first.bytes,
-                                    errbuf_, sizeof errbuf_),
+    if (verify_slot_enabled() &&
+        call_failed(api.verify_slot(dev_, table_.slot_of(first.layer, first.expert), first_stage.data(), first.bytes,
+                                   errbuf_, sizeof errbuf_),
                     "verify", err)) {
         close();
         return false;
