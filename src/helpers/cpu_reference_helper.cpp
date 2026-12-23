@@ -25,6 +25,7 @@ namespace {
 using namespace strata::kernels::cpu;
 
 constexpr int kVisible = 1;   // one "device": this process's memory
+constexpr int32_t kPipelineSlots = 2;   // independent launch states; the CPU reference has no streams
 
 struct Slot {
     std::unique_ptr<uint8_t[]> bytes;
@@ -37,16 +38,12 @@ int fail(char* err, size_t cap, const std::string& msg, int code = 1) {
 }
 }  // namespace
 
-struct strata_helper_device {
-    std::vector<Slot> slots;
-    int64_t total = 0;
-    int64_t n_embd = 0, n_ff = 0, max_entries = 0, max_tokens = 0;
-    bool native = false;
-    // per-launch state
+struct Launch {
     std::vector<float> rows;          // n_entries * n_embd, the packed result
     std::vector<float> reduced_rows;  // n_tok * n_embd, the reduced result
     std::vector<int32_t> red_row;     // scratch: n_tok * k -> packed row index
     std::vector<float> x;             // the activation rows, copied at begin
+    int64_t n_embd = 0, n_ff = 0;
     // native scratch, one row per token of the window: an expert is applied to ALL its tokens in one call, as the
     // pool's ExpertJobMulti does - some gate/up types take a multi-token kernel from native_gu_mt_min tokens on,
     // which is not bit-equal to the per-token kernel (#152), so one entry at a time would not match the pool
@@ -64,6 +61,14 @@ struct strata_helper_device {
     bool pending = false;
     bool reduced = false;
     std::string pending_err;
+};
+
+struct strata_helper_device {
+    std::vector<Slot> slots;
+    std::vector<Launch> launches;
+    int64_t total = 0;
+    int64_t n_embd = 0, n_ff = 0, max_entries = 0, max_tokens = 0;
+    bool native = false;
 };
 
 namespace {
@@ -97,17 +102,21 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
         dev->slots[(size_t) s].size = bytes;
         dev->total += bytes;
     }
-    dev->rows.assign((size_t) (p->max_entries * p->n_embd), 0.0f);
-    dev->reduced_rows.assign((size_t) (p->max_tokens * p->n_embd), 0.0f);
-    dev->x.assign((size_t) (p->max_tokens * p->n_embd), 0.0f);
-    dev->act.assign((size_t) p->max_tokens * kNativeActBytes, 0);
-    dev->hq.assign((size_t) p->max_tokens * kNativeHBytes, 0);
-    dev->ff.assign((size_t) p->max_tokens * (size_t) p->n_ff, 0.0f);
-    dev->act_done.assign((size_t) p->max_tokens, 0);
-    dev->act_q2.resize((size_t) p->max_tokens);
-    dev->h_q2.resize((size_t) p->max_tokens);
-    dev->gbuf.assign((size_t) p->max_tokens * (size_t) p->n_ff, 0.0f);
-    dev->ubuf.assign((size_t) p->max_tokens * (size_t) p->n_ff, 0.0f);
+    dev->launches.resize((size_t) kPipelineSlots);
+    for (Launch& l : dev->launches) {
+        l.n_embd = p->n_embd; l.n_ff = p->n_ff;
+        l.rows.assign((size_t) (p->max_entries * p->n_embd), 0.0f);
+        l.reduced_rows.assign((size_t) (p->max_tokens * p->n_embd), 0.0f);
+        l.x.assign((size_t) (p->max_tokens * p->n_embd), 0.0f);
+        l.act.assign((size_t) p->max_tokens * kNativeActBytes, 0);
+        l.hq.assign((size_t) p->max_tokens * kNativeHBytes, 0);
+        l.ff.assign((size_t) p->max_tokens * (size_t) p->n_ff, 0.0f);
+        l.act_done.assign((size_t) p->max_tokens, 0);
+        l.act_q2.resize((size_t) p->max_tokens);
+        l.h_q2.resize((size_t) p->max_tokens);
+        l.gbuf.assign((size_t) p->max_tokens * (size_t) p->n_ff, 0.0f);
+        l.ubuf.assign((size_t) p->max_tokens * (size_t) p->n_ff, 0.0f);
+    }
     *out = dev.release();
     return 0;
 }
@@ -144,7 +153,7 @@ int w_read_slot(strata_helper_device* dev, int32_t slot, uint8_t* dst, int64_t b
 // pool's Q2_0 branch (q2_native_kernels): act_quant_any activations, q2_rows_any rows, SwiGLU after.  Bitwise the
 // pool's result for the same (expert, tokens): every kernel here computes a row independently of the row range the
 // pool's tasks split it into.
-void native_group(strata_helper_device& d, const uint8_t* blob, const int32_t* toks, int nt, float* const* out_rows) {
+void native_group(Launch& d, const uint8_t* blob, const int32_t* toks, int nt, float* const* out_rows) {
     const NativeFmt& f = d.fmt;
     const bool q2_gu = q2_native_kernels(f.gu_type), q2_d = q2_native_kernels(f.d_type);
     const void* acts[MAXT]; const ActQ* acts_q2[MAXT]; float* ffs[MAXT];
@@ -190,23 +199,28 @@ void native_group(strata_helper_device& d, const uint8_t* blob, const int32_t* t
     }
 }
 
-int w_begin(strata_helper_device* dev, const strata_helper_launch* L, char* err, size_t cap) {
+Launch* launch_of(strata_helper_device* dev, int32_t slot) {
+    if (!dev || slot < 0 || (size_t) slot >= dev->launches.size()) return nullptr;
+    return &dev->launches[(size_t) slot];
+}
+
+int begin_impl(strata_helper_device* dev, Launch& s, const strata_helper_launch* L, char* err, size_t cap) {
     if (!dev || !L) return fail(err, cap, "cpu-reference: bad begin arguments");
     if (L->n_entries < 0 || L->n_entries > dev->max_entries || L->n_tok <= 0 || L->n_tok > dev->max_tokens || !L->x)
         return fail(err, cap, "cpu-reference: a launch outside the opened bounds");
-    std::memcpy(dev->x.data(), L->x, (size_t) (L->n_tok * dev->n_embd) * sizeof(float));
+    std::memcpy(s.x.data(), L->x, (size_t) (L->n_tok * dev->n_embd) * sizeof(float));
     if (dev->native) {
-        if (L->gu_type != dev->fmt_gu || L->d_type != dev->fmt_d) {
+        if (L->gu_type != s.fmt_gu || L->d_type != s.fmt_d) {
             std::string why;
-            if (!native_fmt(L->gu_type, L->d_type, dev->n_embd, dev->n_ff, dev->fmt, why))
+            if (!native_fmt(L->gu_type, L->d_type, dev->n_embd, dev->n_ff, s.fmt, why))
                 return fail(err, cap, "cpu-reference: " + why);
-            dev->fmt_gu = L->gu_type; dev->fmt_d = L->d_type;
+            s.fmt_gu = L->gu_type; s.fmt_d = L->d_type;
         }
     } else {
         // the S2 pack: one quantized activation per token would be shared across experts in the pool; here each
         // entry quantizes its own, which is the same bytes (the quantizer is a pure function of the row)
     }
-    std::fill(dev->act_done.begin(), dev->act_done.end(), 0);
+    std::fill(s.act_done.begin(), s.act_done.end(), 0);
     for (int32_t g = 0; g < L->n_groups; ++g) {
         const int32_t slot = L->slot[g];
         if (slot < 0 || (size_t) slot >= dev->slots.size()) return fail(err, cap, "cpu-reference: a launch names a slot that does not exist");
@@ -217,34 +231,34 @@ int w_begin(strata_helper_device* dev, const strata_helper_launch* L, char* err,
             if (L->tok[i] < 0 || L->tok[i] >= L->n_tok) return fail(err, cap, "cpu-reference: a launch entry names a token outside the window");
         if (dev->native) {
             float* outs[MAXT];
-            for (int32_t i = first; i < last; ++i) outs[i - first] = dev->rows.data() + (size_t) i * dev->n_embd;
-            native_group(*dev, blob, L->tok + first, (int) (last - first), outs);
+            for (int32_t i = first; i < last; ++i) outs[i - first] = s.rows.data() + (size_t) i * dev->n_embd;
+            native_group(s, blob, L->tok + first, (int) (last - first), outs);
         } else {
             for (int32_t i = first; i < last; ++i) {
-                act_quant_q8_1(dev->x.data() + (size_t) L->tok[i] * dev->n_embd, (int) dev->n_embd, dev->act_q);
-                s2_expert_vnni_q(blob, dev->act_q, dev->rows.data() + (size_t) i * dev->n_embd, dev->ws);
+                act_quant_q8_1(s.x.data() + (size_t) L->tok[i] * dev->n_embd, (int) dev->n_embd, s.act_q);
+                s2_expert_vnni_q(blob, s.act_q, s.rows.data() + (size_t) i * dev->n_embd, s.ws);
             }
         }
     }
-    dev->reduced = false;
-    dev->pending = true;
+    s.reduced = false;
+    s.pending = true;
     return 0;
 }
 
-int w_begin_reduced(strata_helper_device* dev, const strata_helper_launch* L, const float* weights,
-                    const int32_t* orig_row, int32_t k, char* err, size_t cap) {
+int begin_reduced_impl(strata_helper_device* dev, Launch& s, const strata_helper_launch* L, const float* weights,
+                       const int32_t* orig_row, int32_t k, char* err, size_t cap) {
     if (!dev || !L || k <= 0 || !weights || (L->n_entries > 0 && !orig_row))
         return fail(err, cap, "cpu-reference: bad begin_reduced arguments");
     if (L->n_entries < 0 || L->n_entries > dev->max_entries || L->n_tok <= 0 || L->n_tok > dev->max_tokens)
         return fail(err, cap, "cpu-reference: a launch outside the opened bounds");
     const int64_t nk = L->n_tok * (int64_t) k;
-    dev->red_row.assign((size_t) nk, -1);
+    s.red_row.assign((size_t) nk, -1);
     for (int32_t i = 0; i < L->n_entries; ++i) {
         const int32_t r = orig_row[i];
         if (r < 0 || r >= nk) return fail(err, cap, "cpu-reference: orig_row index out of range");
-        dev->red_row[(size_t) r] = i;
+        s.red_row[(size_t) r] = i;
     }
-    const int rc = w_begin(dev, L, err, cap);
+    const int rc = begin_impl(dev, s, L, err, cap);
     if (rc != 0) return rc;
     const int64_t embd = dev->n_embd;
     for (int64_t t = 0; t < L->n_tok; ++t) {
@@ -252,22 +266,56 @@ int w_begin_reduced(strata_helper_device* dev, const strata_helper_launch* L, co
         for (int64_t c = 0; c < embd; ++c) {
             float v = 0.0f;
             for (int32_t j = 0; j < k; ++j) {
-                const int32_t r = dev->red_row[(size_t) (base + j)];
-                if (r >= 0) v += dev->rows[(size_t) r * (size_t) embd + (size_t) c] * weights[(size_t) (base + j)];
+                const int32_t r = s.red_row[(size_t) (base + j)];
+                if (r >= 0) v += s.rows[(size_t) r * (size_t) embd + (size_t) c] * weights[(size_t) (base + j)];
             }
-            dev->reduced_rows[(size_t) t * (size_t) embd + (size_t) c] = v;
+            s.reduced_rows[(size_t) t * (size_t) embd + (size_t) c] = v;
         }
     }
-    dev->reduced = true;
+    s.reduced = true;
     return 0;
 }
 
-int w_finish(strata_helper_device* dev, const float** rows, char* err, size_t cap) {
-    if (!dev || !rows) return fail(err, cap, "cpu-reference: bad finish arguments");
-    if (!dev->pending) return fail(err, cap, "cpu-reference: finish without a begin");
-    dev->pending = false;
-    *rows = dev->reduced ? dev->reduced_rows.data() : dev->rows.data();
+int finish_impl(Launch& s, const float** rows, char* err, size_t cap) {
+    if (!rows) return fail(err, cap, "cpu-reference: bad finish arguments");
+    if (!s.pending) return fail(err, cap, "cpu-reference: finish without a begin");
+    s.pending = false;
+    *rows = s.reduced ? s.reduced_rows.data() : s.rows.data();
     return 0;
+}
+
+int w_begin(strata_helper_device* dev, const strata_helper_launch* L, char* err, size_t cap) {
+    Launch* s = launch_of(dev, 0);
+    return s ? begin_impl(dev, *s, L, err, cap) : fail(err, cap, "cpu-reference: no launch slot 0");
+}
+
+int w_begin_slot(strata_helper_device* dev, int32_t slot, const strata_helper_launch* L, char* err, size_t cap) {
+    Launch* s = launch_of(dev, slot);
+    return s ? begin_impl(dev, *s, L, err, cap) : fail(err, cap, "cpu-reference: bad launch slot");
+}
+
+int w_begin_reduced(strata_helper_device* dev, const strata_helper_launch* L, const float* weights,
+                    const int32_t* orig_row, int32_t k, char* err, size_t cap) {
+    Launch* s = launch_of(dev, 0);
+    return s ? begin_reduced_impl(dev, *s, L, weights, orig_row, k, err, cap)
+             : fail(err, cap, "cpu-reference: no launch slot 0");
+}
+
+int w_begin_reduced_slot(strata_helper_device* dev, int32_t slot, const strata_helper_launch* L, const float* weights,
+                         const int32_t* orig_row, int32_t k, char* err, size_t cap) {
+    Launch* s = launch_of(dev, slot);
+    return s ? begin_reduced_impl(dev, *s, L, weights, orig_row, k, err, cap)
+             : fail(err, cap, "cpu-reference: bad launch slot");
+}
+
+int w_finish(strata_helper_device* dev, const float** rows, char* err, size_t cap) {
+    Launch* s = launch_of(dev, 0);
+    return s ? finish_impl(*s, rows, err, cap) : fail(err, cap, "cpu-reference: no launch slot 0");
+}
+
+int w_finish_slot(strata_helper_device* dev, int32_t slot, const float** rows, char* err, size_t cap) {
+    Launch* s = launch_of(dev, slot);
+    return s ? finish_impl(*s, rows, err, cap) : fail(err, cap, "cpu-reference: bad launch slot");
 }
 
 double w_gib(strata_helper_device* dev) { return dev ? (double) dev->total / 1073741824.0 : 0.0; }
@@ -276,7 +324,8 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), "cpu-reference",
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
-    STRATA_HELPER_CAP_REDUCE, w_begin_reduced,
+    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE, w_begin_reduced,
+    kPipelineSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
 };
 }  // namespace
 

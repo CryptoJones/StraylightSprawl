@@ -30,8 +30,10 @@ public:
 
     /// `kind` is the primary verifier's classification (-1 = CPU candidate), or null on the one-token path.
     /// Entries already served on CUDA0 (`primary_res` >= 0) are excluded.
+    /// `group` selects an independent launch slot of a pipelined worker (0 = the legacy single-pending launch).
     virtual bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                       const int32_t* kind, const int32_t* primary_res, std::string& err) = 0;
+                       const int32_t* kind, const int32_t* primary_res, std::string& err,
+                       int32_t group = 0) = 0;
     /// Whether begin() claimed entry `index` of the current window (index = token * k + routed slot).
     virtual bool owns(int64_t index) const = 0;
     /// Whether this helper's cache holds (layer, expert) right now.
@@ -39,7 +41,9 @@ public:
     /// Whether the in-flight launch writes reduced per-token rows via RemoteExpertOpt instead of `out`.
     virtual bool reduced_launch() const { return false; }
     /// Waits for the helper and writes its rows into `out` (H floats per entry, at the entry's routed index).
-    virtual bool finish(float* out, std::string& err) = 0;
+    virtual bool finish(float* out, std::string& err, int32_t group = 0) = 0;
+    /// Whether this helper owns independent worker launch slots beyond the legacy one.
+    virtual bool supports_pipeline() const { return false; }
 
     // ---- the reports
     virtual int64_t resident() const = 0;          ///< experts held
