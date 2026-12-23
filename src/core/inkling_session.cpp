@@ -892,7 +892,7 @@ bool InklingSession::eval_moe_cpu(const PhysBlockWeights& pb, int n_tokens, cons
 }
 
 bool InklingSession::eval_moe(const PhysBlockWeights& pb, int32_t phys_block, int n_tokens, void* stream,
-                              std::string& err) {
+                              std::string& err, bool moe_in_staged) {
     const int64_t n_embd = geom_.n_embd;
     const int k = (int) geom_.expert_used_count;
     const int total_entries = n_tokens * k;
@@ -924,6 +924,12 @@ bool InklingSession::eval_moe(const PhysBlockWeights& pb, int32_t phys_block, in
     }
 
     InklingPrimaryBatch batch{};
+    // Without a helper, the host activation is needed only for CPU-computed experts.  With a helper the caller
+    // staged it beside the router payload, under the router's single stream sync.
+    bool need_cpu = false;
+    if (has_non_primary && foreign_ == nullptr)
+        for (int idx = 0; idx < total_entries; ++idx)
+            if (h_skip_mask_[(size_t) idx] == 0) { need_cpu = true; break; }
     auto build_primary_batch = [&]() -> bool {
         batch = InklingPrimaryBatch{};
         batch.n_tokens = n_tokens;
@@ -984,14 +990,15 @@ bool InklingSession::eval_moe(const PhysBlockWeights& pb, int32_t phys_block, in
     // reduction adds the helper partial once it is back on the device.
     bool began_helper = false;
     bool helper_layer = false;
-    bool need_cpu = false;
     std::vector<uint8_t> cpu_skip;
     if (has_non_primary) {
-        if (!copy_d2h(h_moe_in_.data(), d_cur_, cur_bytes, err, stream)) return false;
-        const cudaError_t se = stream ? cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) : cudaDeviceSynchronize();
-        if (se != cudaSuccess) {
-            err = std::string("inkling_session: D2H activation sync failed: ") + cudaGetErrorString(se);
-            return false;
+        if (!moe_in_staged && need_cpu) {
+            if (!copy_d2h(h_moe_in_.data(), d_cur_, cur_bytes, err, stream)) return false;
+            const cudaError_t se = stream ? cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) : cudaDeviceSynchronize();
+            if (se != cudaSuccess) {
+                err = std::string("inkling_session: D2H activation sync failed: ") + cudaGetErrorString(se);
+                return false;
+            }
         }
         std::fill(h_moe_out_.begin(), h_moe_out_.begin() + (size_t) n_tokens * (size_t) n_embd, 0.0f);
 
@@ -1961,6 +1968,10 @@ bool InklingSession::forward_tokens_mode(const int32_t* tokens, int n_tokens, in
             (int) geom_.expert_used_count, 1e-20f, geom_.expert_weights_scale, stream);
 
         const size_t k_cnt = (size_t) n_tokens * (size_t) geom_.expert_used_count;
+        // One stream sync covers the router payload AND the activation the helper/CPU experts need.  eval_moe()
+        // used to issue its own D2H + cudaStreamSynchronize after this one, on every MoE visit.
+        const bool moe_in_staged = foreign_ != nullptr;
+        if (moe_in_staged && !copy_d2h(h_moe_in_.data(), d_cur_, cur_bytes, err, stream)) return false;
         if (!copy_d2h(h_rids_.data(), d_router_ids_, k_cnt * sizeof(int32_t), err, stream) ||
             !copy_d2h(h_rw_.data(), d_router_w_, k_cnt * sizeof(float), err, stream)) {
             return false;
@@ -1971,7 +1982,7 @@ bool InklingSession::forward_tokens_mode(const int32_t* tokens, int n_tokens, in
             return false;
         }
 
-        if (!eval_moe(pb, v.physical, n_tokens, stream, err)) return false;
+        if (!eval_moe(pb, v.physical, n_tokens, stream, err, moe_in_staged)) return false;
 
         kernels::inkling_shortconv(ring, d_moe_out_, static_cast<const float*>(pb.ffn_post_conv.dev), nullptr, d_cur_,
                                    n_tokens, (int) n_embd, ring_ch, (int) (2 * kv_dim + n_embd),

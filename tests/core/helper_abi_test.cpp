@@ -38,6 +38,10 @@ int main(int argc, char** argv) {
     check(lib->supports_reduce(), "cpu-reference supports_reduce");
     check((lib->caps() & STRATA_HELPER_CAP_REDUCE) != 0 && lib->begin_reduced_fn() != nullptr,
           "cpu-reference CAP_REDUCE and begin_reduced populated");
+    check(lib->supports_pipeline() && lib->pipeline_slots() >= 2, "cpu-reference supports independent launch slots");
+    check((lib->caps() & STRATA_HELPER_CAP_PIPELINE) != 0 && lib->begin_slot_fn() != nullptr &&
+          lib->begin_reduced_slot_fn() != nullptr && lib->finish_slot_fn() != nullptr,
+          "cpu-reference CAP_PIPELINE and slot functions populated");
     check(api.device_count() == 1, "one device");
     double free_gib = 0;
     check(strata::core::ForeignExperts::preflight(*lib, 0, free_gib, err), "preflight device 0");
@@ -151,6 +155,26 @@ int main(int argc, char** argv) {
             check(api.finish(rdev, &red, buf, sizeof buf) == 0 && red != nullptr, "reduced finish");
             check(red != nullptr && std::memcmp(red, oracle.data(), oracle.size() * sizeof(float)) == 0,
                   "CPU begin_reduced matches j=0..k-1 FP32 oracle byte-for-byte");
+
+            // Two independent launch slots: starting/finishing slot 1 must not disturb slot 0's rows.
+            check(api.begin(rdev, &la, buf, sizeof buf) == 0, "unreduced begin on legacy slot 0");
+            check(api.begin_reduced_slot(rdev, 1, &la, weights.data(), orig_row, kK, buf, sizeof buf) == 0,
+                  "begin_reduced_slot on slot 1 while slot 0 is pending");
+            const float* slot1 = nullptr;
+            check(api.finish_slot(rdev, 1, &slot1, buf, sizeof buf) == 0 && slot1 != nullptr, "finish_slot 1");
+            check(slot1 != nullptr && std::memcmp(slot1, oracle.data(), oracle.size() * sizeof(float)) == 0,
+                  "slot 1's reduced rows match the FP32 oracle");
+            const float* slot0 = nullptr;
+            check(api.finish(rdev, &slot0, buf, sizeof buf) == 0 && slot0 != nullptr, "legacy finish after slot 1");
+            check(slot0 != nullptr && std::memcmp(slot0, unreduced.data(), unreduced.size() * sizeof(float)) == 0,
+                  "slot 0's rows survive slot 1's begin/finish");
+            check(api.finish_slot(rdev, 1, &slot1, buf, sizeof buf) != 0, "finish_slot refuses a drained slot");
+            check(api.begin_slot(rdev, 2, &la, buf, sizeof buf) != 0, "begin_slot refuses an unknown slot");
+            check(api.begin_slot(rdev, 1, &la, buf, sizeof buf) == 0, "begin_slot on slot 1");
+            check(api.finish_slot(rdev, 1, &slot1, buf, sizeof buf) == 0 && slot1 != nullptr,
+                  "finish_slot 1 unreduced");
+            check(slot1 != nullptr && std::memcmp(slot1, unreduced.data(), unreduced.size() * sizeof(float)) == 0,
+                  "slot 1's unreduced rows match slot 0's oracle rows");
 
             // Zero-entry reduced launch must return zeroed n_tok * n_embd floats.
             strata_helper_launch empty_la = la;
