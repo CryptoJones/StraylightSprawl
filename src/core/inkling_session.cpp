@@ -1392,19 +1392,27 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
         cl.gu_types.resize((size_t) g.n_phys, 0);
         cl.d_types.resize((size_t) g.n_phys, 0);
 
+        // Stratified admission: spread experts across all blocks for partial coverage
+        // instead of filling early blocks completely and leaving later blocks empty.
         uint64_t planned_bytes = 0;
         const bool capped = helper->max_slots > 0;
+
+        // First pass: set up layout types for all blocks
         for (int64_t b = 0; b < g.n_phys; ++b) {
             const PhysBlockWeights& pb = blocks_[(size_t) b];
             cl.gu_types[(size_t) b] = (int32_t) pb.ffn_gate_up_exps->type;
             cl.d_types[(size_t) b] = (int32_t) pb.ffn_down_exps->type;
+        }
 
-            if (block_slot_bytes[(size_t) b] == 0) continue;  // Unsupported type
-
-            const uint64_t aligned_slot = ((uint64_t) block_slot_bytes[(size_t) b] + 255u) / 256u * 256u;
-            for (int64_t e = 0; e < g.n_expert; ++e) {
+        // Second pass: round-robin admission — one expert per block per pass
+        for (int64_t e = 0; e < g.n_expert; ++e) {
+            for (int64_t b = 0; b < g.n_phys; ++b) {
                 if (capped && (int64_t) slot_specs.size() >= helper->max_slots) break;
+                if (block_slot_bytes[(size_t) b] == 0) continue;  // Unsupported type
+
+                const uint64_t aligned_slot = ((uint64_t) block_slot_bytes[(size_t) b] + 255u) / 256u * 256u;
                 if (!capped && planned_bytes + aligned_slot + (512ull << 20) > free_bytes) break;
+
                 slot_specs.push_back(ForeignExperts::CustomSlotSpec{(int32_t) b, (int32_t) e, block_slot_bytes[(size_t) b]});
                 planned_bytes += aligned_slot;
             }
