@@ -112,9 +112,15 @@ struct strata_helper_device {
     // Streams and buffers
     cudaStream_t stream = nullptr;
     float* h_x = nullptr;                // pinned: max_tokens * n_embd
-    float* h_out = nullptr;              // pinned: max_entries * n_embd
+    float* h_out = nullptr;              // pinned: max_entries * n_embd (n_tok * n_embd when reduced)
     float* d_x = nullptr;
     float* d_out = nullptr;
+    float* d_sum = nullptr;              // reduced result: max_tokens * n_embd
+    // begin_reduced staging: packed-row index and routing weight per routed entry (n_tok * k <= max_entries)
+    int32_t* h_red_row = nullptr;        // pinned: max_entries
+    float* h_red_w = nullptr;            // pinned: max_entries
+    int32_t* d_red_row = nullptr;
+    float* d_red_w = nullptr;
 
     // Router weights (FP32, device memory)
     float* d_router_weights = nullptr;   // n_embd * n_expert
@@ -149,6 +155,23 @@ size_t align256(size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 size_t expert_smem_bytes(int64_t n_act) {
     return static_cast<size_t>(n_act) * sizeof(float);
+}
+
+// Weighted sum of the packed expert rows into one row per token, as hip_helper.cu's reduce kernel.
+// row[t*k+j] names the packed row of routed entry (t,j), or -1 when the helper did not compute it;
+// the reduced row is what crosses the link instead of one full row per routed expert.
+__global__ void reduce_experts_kernel(const float* parts, const int32_t* row, const float* weights,
+                                      int32_t n_tok, int32_t k, int64_t n_embd, float* sum) {
+    const int t = (int) blockIdx.y;
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tok || c >= n_embd) return;
+    float v = 0.0f;
+    const int64_t base = (int64_t) t * k;
+    for (int32_t j = 0; j < k; ++j) {
+        const int32_t r = row[base + j];
+        if (r >= 0) v += parts[(int64_t) r * n_embd + c] * weights[base + j];
+    }
+    sum[(int64_t) t * n_embd + c] = v;
 }
 
 // HIP kernel implementations for Inkling 2 expert computation.
@@ -607,13 +630,18 @@ void release(strata_helper_device* d) {
         if (d->arena) cudaFree(d->arena);
         if (d->d_x) cudaFree(d->d_x);
         if (d->d_out) cudaFree(d->d_out);
+        if (d->d_sum) cudaFree(d->d_sum);
         if (d->d_router_weights) cudaFree(d->d_router_weights);
         if (d->d_ff) cudaFree(d->d_ff);
         if (d->d_slot_scales) cudaFree(d->d_slot_scales);
         if (d->d_entries) cudaFree(d->d_entries);
+        if (d->d_red_row) cudaFree(d->d_red_row);
+        if (d->d_red_w) cudaFree(d->d_red_w);
         if (d->h_x) cudaFreeHost(d->h_x);
         if (d->h_out) cudaFreeHost(d->h_out);
         if (d->h_entries) cudaFreeHost(d->h_entries);
+        if (d->h_red_row) cudaFreeHost(d->h_red_row);
+        if (d->h_red_w) cudaFreeHost(d->h_red_w);
         for (cudaEvent_t& e : d->ev) if (e) cudaEventDestroy(e);
         if (d->stream) cudaStreamDestroy(d->stream);
     }
@@ -674,11 +702,16 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
         check(cudaHostAlloc((void**) &d->h_out, CAP * H * sizeof(float), cudaHostAllocPortable), "result staging", err, cap) &&
         check(cudaMalloc((void**) &d->d_x, T * H * sizeof(float)), "input", err, cap) &&
         check(cudaMalloc((void**) &d->d_out, CAP * H * sizeof(float)), "result", err, cap) &&
+        check(cudaMalloc((void**) &d->d_sum, T * H * sizeof(float)), "reduced result", err, cap) &&
         check(cudaMalloc((void**) &d->d_router_weights, H * d->n_expert * sizeof(float)), "router weights", err, cap) &&
         check(cudaMalloc((void**) &d->d_ff, CAP * FF * sizeof(float)), "hidden rows", err, cap) &&
         check(cudaMalloc((void**) &d->d_slot_scales, (size_t) p->n_slots * 2 * sizeof(float)), "slot scales", err, cap) &&
         check(cudaMalloc((void**) &d->d_entries, CAP * sizeof(ExpertEntry)), "entry table", err, cap) &&
-        check(cudaHostAlloc((void**) &d->h_entries, CAP * sizeof(ExpertEntry), cudaHostAllocPortable), "entry staging", err, cap);
+        check(cudaHostAlloc((void**) &d->h_entries, CAP * sizeof(ExpertEntry), cudaHostAllocPortable), "entry staging", err, cap) &&
+        check(cudaHostAlloc((void**) &d->h_red_row, CAP * sizeof(int32_t), cudaHostAllocPortable), "reduce row staging", err, cap) &&
+        check(cudaHostAlloc((void**) &d->h_red_w, CAP * sizeof(float), cudaHostAllocPortable), "reduce weight staging", err, cap) &&
+        check(cudaMalloc((void**) &d->d_red_row, CAP * sizeof(int32_t)), "reduce row", err, cap) &&
+        check(cudaMalloc((void**) &d->d_red_w, CAP * sizeof(float)), "reduce weight", err, cap);
 
     if (!ok) return 1;
 
@@ -760,14 +793,21 @@ int w_verify_slot(strata_helper_device* d, int32_t slot, const uint8_t* blob, in
     return 0;
 }
 
-int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, size_t cap) {
+int launch_impl(strata_helper_device* d, const strata_helper_launch* L, const float* weights,
+                const int32_t* orig_row, int32_t k, bool reduced, char* err, size_t cap) {
     if (!d || !L || !L->x || L->n_tok <= 0 || L->n_tok > d->max_tokens || L->n_entries < 0 || L->n_entries > d->max_entries)
         return fail(err, cap, std::string(kBackend) + " worker: a launch outside the opened bounds");
+    if (reduced && (k <= 0 || !weights || (L->n_entries > 0 && !orig_row)))
+        return fail(err, cap, std::string(kBackend) + " worker: bad begin_reduced arguments");
+    const int64_t nk = reduced ? (int64_t) L->n_tok * k : 0;
+    if (nk > d->max_entries)
+        return fail(err, cap, std::string(kBackend) + " worker: a reduced launch wider than the opened entries");
 
     d->n_entries = L->n_entries;
     d->pending = false;
 
     if (L->n_entries == 0) {
+        if (reduced) std::memset(d->h_out, 0, (size_t) L->n_tok * (size_t) d->n_embd * sizeof(float));
         d->pending = true;
         return 0;
     }
@@ -829,6 +869,18 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
         prev = L->start[g + 1];
     }
 
+    // Reduce metadata: packed row i answers routed entry orig_row[i]; the rest stay -1 (primary/CPU rows).
+    if (reduced) {
+        std::fill(d->h_red_row, d->h_red_row + nk, -1);
+        for (int32_t i = 0; i < L->n_entries; ++i) {
+            const int32_t r = orig_row[i];
+            if (r < 0 || r >= nk)
+                return fail(err, cap, std::string(kBackend) + " worker: orig_row index out of range");
+            d->h_red_row[r] = i;
+        }
+        std::memcpy(d->h_red_w, weights, (size_t) nk * sizeof(float));
+    }
+
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
 
@@ -840,6 +892,10 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
 
     if (!check(cudaMemcpyAsync(d->d_x, d->h_x, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyHostToDevice, d->stream), "copy input", err, cap) ||
         !check(cudaMemcpyAsync(d->d_entries, d->h_entries, (size_t) L->n_entries * sizeof(ExpertEntry), cudaMemcpyHostToDevice, d->stream), "copy entries", err, cap))
+        return 1;
+    if (reduced &&
+        (!check(cudaMemcpyAsync(d->d_red_row, d->h_red_row, (size_t) nk * sizeof(int32_t), cudaMemcpyHostToDevice, d->stream), "copy reduce rows", err, cap) ||
+         !check(cudaMemcpyAsync(d->d_red_w, d->h_red_w, (size_t) nk * sizeof(float), cudaMemcpyHostToDevice, d->stream), "copy reduce weights", err, cap)))
         return 1;
 
     if (d->timing) cudaEventRecord(d->ev[1], d->stream);
@@ -872,11 +928,29 @@ int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, s
 #endif
 
     if (d->timing) cudaEventRecord(d->ev[2], d->stream);
-    if (!check(cudaMemcpyAsync(d->h_out, d->d_out, (size_t) L->n_entries * H * sizeof(float), cudaMemcpyDeviceToHost, d->stream), "copy to host", err, cap))
-        return 1;
+    if (reduced) {
+        reduce_experts_kernel<<<dim3((unsigned) ((H + 255) / 256), (unsigned) L->n_tok), 256, 0, d->stream>>>(
+            d->d_out, d->d_red_row, d->d_red_w, (int32_t) L->n_tok, k, (int64_t) H, d->d_sum);
+        if (!check(cudaGetLastError(), "reduce kernel", err, cap)) return 1;
+        if (!check(cudaMemcpyAsync(d->h_out, d->d_sum, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyDeviceToHost, d->stream),
+                   "copy reduced results", err, cap))
+            return 1;
+    } else {
+        if (!check(cudaMemcpyAsync(d->h_out, d->d_out, (size_t) L->n_entries * H * sizeof(float), cudaMemcpyDeviceToHost, d->stream), "copy to host", err, cap))
+            return 1;
+    }
     if (d->timing) cudaEventRecord(d->ev[3], d->stream);
     d->pending = true;
     return 0;
+}
+
+int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, size_t cap) {
+    return launch_impl(d, L, nullptr, nullptr, 0, false, err, cap);
+}
+
+int w_begin_reduced(strata_helper_device* d, const strata_helper_launch* L, const float* weights,
+                    const int32_t* orig_row, int32_t k, char* err, size_t cap) {
+    return launch_impl(d, L, weights, orig_row, k, true, err, cap);
 }
 
 int w_finish(strata_helper_device* d, const float** rows, char* err, size_t cap) {
@@ -918,8 +992,8 @@ const strata_helper_api kApi = {
     w_begin,
     w_finish,
     w_gib,
-    0,  // caps
-    nullptr,  // begin_reduced
+    STRATA_HELPER_CAP_REDUCE,
+    w_begin_reduced,
 };
 
 } // anonymous namespace

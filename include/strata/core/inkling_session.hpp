@@ -252,6 +252,7 @@ private:
 
     // Reusable host scratch buffers (avoid per-token heap churn)
     std::vector<float> h_embd_, h_moe_in_, h_moe_out_, h_rw_, h_expert_w_, h_logits_full_, h_helper_rows_;
+    std::vector<float> h_helper_sum_;    // reduced helper rows (n_tok * n_embd) when the worker reduces
     std::vector<int32_t> h_rids_;
     std::vector<uint8_t> h_skip_mask_;
     std::vector<const float*> h_mix_states_;

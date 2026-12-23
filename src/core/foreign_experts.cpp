@@ -164,6 +164,7 @@ void ForeignExperts::close() {
     launched_ = false;
     reduced_ = false;
     n_tok_ = 0;
+    red_weights_ = nullptr;
     piped_.clear();
     lib_.reset();
 }
@@ -520,16 +521,20 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
             launch.d_type = fmt.d_type;
         }
     }
-    const bool reduce = remote_opt_ && remote_opt_->active() && !shadow_ && supports_reduce();
+    // Reduce when the worker supports it and something supplies the routing weights: RemoteExpertOpt (the
+    // Frankenstein serve path) or the direct window weights an inkling2 session sets per begin().
+    const bool reduce = supports_reduce() && !shadow_ &&
+                        (remote_opt_ ? remote_opt_->active() : red_weights_ != nullptr);
+    const float* red_w = remote_opt_ ? remote_opt_->weights() : red_weights_;
     int rc;
     if (group == 0) {
         rc = reduce
-            ? lib_->begin_reduced_fn()(dev_, &launch, remote_opt_->weights(), original_row_.data(),
+            ? lib_->begin_reduced_fn()(dev_, &launch, red_w, original_row_.data(),
                                        (int32_t) k, errbuf_, sizeof errbuf_)
             : lib_->api().begin(dev_, &launch, errbuf_, sizeof errbuf_);
     } else {
         rc = reduce
-            ? lib_->begin_reduced_slot_fn()(dev_, group, &launch, remote_opt_->weights(), original_row_.data(),
+            ? lib_->begin_reduced_slot_fn()(dev_, group, &launch, red_w, original_row_.data(),
                                             (int32_t) k, errbuf_, sizeof errbuf_)
             : lib_->begin_slot_fn()(dev_, group, &launch, errbuf_, sizeof errbuf_);
     }
@@ -577,9 +582,14 @@ bool ForeignExperts::finish(float* out, std::string& err, int32_t group) {
     if (call_failed(rc, "finish", err)) return false;
     if (!rows) { err = label_ + " experts: finish returned no rows"; return false; }
     if (was_reduced) {
-        if (!remote_opt_) { err = label_ + " experts: reduced finish without RemoteExpertOpt"; return false; }
-        remote_opt_->accumulate_host(rows, piped ? rec->n_tok : n_tok_,
-                                     piped ? rec->owned.data() : owned_.data());
+        if (remote_opt_) {
+            remote_opt_->accumulate_host(rows, piped ? rec->n_tok : n_tok_,
+                                         piped ? rec->owned.data() : owned_.data());
+            return true;
+        }
+        // Direct-weights path (the inkling2 session): hand the reduced rows to the caller's out buffer.
+        if (!out) { err = label_ + " experts: reduced finish with no out buffer"; return false; }
+        std::memcpy(out, rows, (size_t) (piped ? rec->n_tok : n_tok_) * (size_t) n_embd_ * sizeof(float));
         return true;
     }
     const size_t H = (size_t) n_embd_;

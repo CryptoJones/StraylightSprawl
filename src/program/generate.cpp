@@ -2400,6 +2400,10 @@ int run_inkling2_cli(const Options& o) {
                      (long long) session.moe_primary_evals(), p_pct, (long long) session.moe_helper_evals(),
                      (long long) session.moe_cpu_fallback_evals(), session.ms_dense_attn(),
                      session.ms_moe_primary(), session.ms_moe_helper(), session.ms_moe_cpu(), session.ms_head());
+        if (const auto* fx = session.foreign_experts()) {
+            std::fprintf(stderr, "inkling2 helper bytes: returned=%llu full_row=%llu\n",
+                         (unsigned long long) fx->returned_bytes(), (unsigned long long) fx->full_row_bytes());
+        }
     }
     return 0;
 }
