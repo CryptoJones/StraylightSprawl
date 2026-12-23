@@ -2,6 +2,16 @@
 
 Mirrors the open items in the [Issues tab](https://github.com/CryptoJones/StraylightSprawl/issues). Keep the two in sync.
 
+## [#13] inkling2 HIP helper ships caps=0 / begin_reduced=nullptr — no D2H reduction over Thunderbolt
+
+**Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/13 · **Status:** closed (fixed by this PR) · **Found:** 2026-12-22 on ronin28 (Inkling-2-Mini-UD-Q4_K_XL, RTX 4060 8 GB + Radeon Pro W5700 8 GB over Thunderbolt3, 32 GB RAM).
+
+`src/helpers/inkling2_hip_helper.cu` registered its v1 ABI table with `0 // caps` and `nullptr // begin_reduced`, while the sibling `src/helpers/hip_helper.cu` ships `STRATA_HELPER_CAP_REDUCE` + `w_begin_reduced`. The core gate in `src/core/foreign_experts.cpp` (`remote_opt_ && active() && !shadow_ && supports_reduce()`) therefore never took the reduce path on the inkling2 CustomLayout tier.
+
+**Measured:** Arm B sweep at strata 52ef7f71e — `returned_bytes == full_row_bytes` EXACTLY at every tier (565346304 == 565346304 at N=1024, decode 3.65 tok/s). The helper computed experts on the W5700 but shipped every full row back over Thunderbolt with zero reduction.
+
+**Wanted:** register `STRATA_HELPER_CAP_REDUCE` and a real `begin_reduced` so the helper reduces expert outputs on-device and returns the reduced result instead of full per-expert rows (~8x D2H byte cut, 8 experts/row → 1 reduced row). The inkling2 session has no `RemoteExpertOpt` (that class is hard-wired to the Frankenstein geometry), so the core also needs a direct per-window weights hook for the CustomLayout path.
+
 ## [#7] Support V620/HIP expert helper together with the resident low-RAM expert mode
 
 **Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/7 · **Status:** open · **Found:** 2026-11-28 on ronin28 (Coder IQ1_M, RTX 4060 8 GB + Radeon Pro V620 32 GB, 31 GB RAM).

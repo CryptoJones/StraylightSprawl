@@ -131,6 +131,10 @@ public:
     void set_shadow(bool on) { shadow_ = on; }
     bool shadow() const { return shadow_; }
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; }
+    /// Direct routing weights (n_tok * k per window, indexed by routed entry) for a worker that supports reduce
+    /// but has no RemoteExpertOpt (the inkling2 session's geometry is not the Frankenstein one).  The buffer must
+    /// outlive the window; set it before begin() and the helper returns reduced rows instead of full rows.
+    void set_reduce_weights(const float* w) { red_weights_ = w; }
     bool supports_reduce() const { return lib_ && lib_->supports_reduce(); }
     bool reduced_launch() const override { return reduced_; }
     bool finish(float* out, std::string& err) override;
@@ -192,6 +196,7 @@ private:
     int64_t primary_resident_ = 0, primary_hits_ = 0;
     std::vector<int32_t> group_of_, group_id_, slot_, start_, tok_, original_row_;
     RemoteExpertOpt* remote_opt_ = nullptr;
+    const float* red_weights_ = nullptr;  // direct window weights when no RemoteExpertOpt is attached
     bool launched_ = false;
     bool reduced_ = false;
     int32_t n_tok_ = 0;

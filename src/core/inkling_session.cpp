@@ -499,6 +499,7 @@ void InklingSession::close() {
     cpu_expert_evals_ = 0;
     ms_dense_attn_ = ms_moe_primary_ = ms_moe_helper_ = ms_moe_cpu_ = ms_head_ = 0.0;
     h_helper_rows_.clear();
+    h_helper_sum_.clear();
     h_skip_mask_.clear();
     h_mix_states_.clear();
     if (own_stream_ != nullptr) {
@@ -996,6 +997,9 @@ bool InklingSession::eval_moe(const PhysBlockWeights& pb, int32_t phys_block, in
         std::fill(h_moe_out_.begin(), h_moe_out_.begin() + (size_t) n_tokens * (size_t) n_embd, 0.0f);
 
         if (foreign_ != nullptr) {
+            // A worker that can reduce takes the window's routing weights and returns one row per token
+            // instead of one per routed expert (the Thunderbolt link carries ~1/k the bytes).
+            if (foreign_->supports_reduce()) foreign_->set_reduce_weights(h_rw_.data());
             const auto h0 = std::chrono::steady_clock::now();
             if (!foreign_->begin(phys_block, h_moe_in_.data(), h_rids_.data(), n_tokens, k, nullptr,
                                  primary_res_.empty() ? nullptr : primary_res_.data(), err)) {
@@ -1037,21 +1041,31 @@ bool InklingSession::eval_moe(const PhysBlockWeights& pb, int32_t phys_block, in
 
     if (has_non_primary) {
         if (need_cpu && !eval_moe_cpu(pb, n_tokens, cpu_skip, err)) return false;
+        // A reducing worker returns n_tokens weighted rows (already scaled by the routing weights) instead of
+        // one row per routed expert; CPU rows still arrive per-entry in h_helper_rows_.
+        const bool helper_reduced = began_helper && foreign_->reduced_launch();
         if (began_helper) {
             const auto h1 = std::chrono::steady_clock::now();
-            if (!foreign_->finish(h_helper_rows_.data(), err)) return false;
+            float* dst = helper_reduced ? h_helper_sum_.data() : h_helper_rows_.data();
+            if (!foreign_->finish(dst, err)) return false;
             ms_moe_helper_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h1).count();
         }
 
         for (int t = 0; t < n_tokens; ++t) {
             float* y_t = h_moe_out_.data() + (size_t) t * (size_t) n_embd;
+            if (helper_reduced) {
+                const float* row = h_helper_sum_.data() + (size_t) t * (size_t) n_embd;
+                for (int64_t o = 0; o < n_embd; ++o) y_t[o] += row[o];
+            }
             for (int r = 0; r < k; ++r) {
                 const int idx = t * k + r;
                 if (h_skip_mask_[(size_t) idx] != 0) continue;
+                const bool owned_by_helper = helper_layer && foreign_->owns(idx);
+                if (owned_by_helper) ++helper_expert_evals_;
+                if (helper_reduced && owned_by_helper) continue;  // already weighted into the reduced row
                 const float w = h_rw_[(size_t) idx];
                 const float* row = h_helper_rows_.data() + (size_t) idx * (size_t) n_embd;
                 for (int64_t o = 0; o < n_embd; ++o) y_t[o] += w * row[o];
-                if (helper_layer && foreign_->owns(idx)) ++helper_expert_evals_;
             }
         }
 
@@ -1524,6 +1538,7 @@ bool InklingSession::open(const std::string& gguf_path, int64_t max_context, int
     h_rids_.resize((size_t) max_batch_ * (size_t) g.expert_used_count);
     h_rw_.resize((size_t) max_batch_ * (size_t) g.expert_used_count);
     h_helper_rows_.resize((size_t) max_batch_ * (size_t) g.expert_used_count * (size_t) g.n_embd);
+    h_helper_sum_.resize(tok_embd_elems);
     h_skip_mask_.resize((size_t) max_batch_ * (size_t) g.expert_used_count);
     h_logits_full_.resize((size_t) max_batch_ * (size_t) g.vocab_padded);
 

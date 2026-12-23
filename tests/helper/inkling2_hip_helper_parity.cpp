@@ -998,9 +998,61 @@ int main() {
         std::printf("%s grouped batch\n", pass_batch ? "PASSED" : "FAILED");
     }
 
+    // begin_reduced: the same grouped batch, but the helper weights and sums the rows on-device and
+    // returns n_tok rows. orig_row maps packed entry -> routed index (t*k+j); finish returns the sum.
+    bool pass_reduced = false;
+    {
+        const int32_t k2 = 2;
+        int32_t r_slots[2] = {0, 1};
+        int32_t r_starts[3] = {0, 2, 3};
+        int32_t r_toks[3] = {0, 1, 0};
+        const int32_t r_orig[3] = {0, 2, 1};   // entry0 -> (t0,j0), entry1 -> (t1,j0), entry2 -> (t0,j1)
+        const float r_w[4] = {0.7f, 0.3f, 1.0f, 0.0f};
+        strata_helper_launch red = {};
+        red.x = x.data();
+        red.n_tok = 2;
+        red.n_entries = 3;
+        red.n_groups = 2;
+        red.slot = r_slots;
+        red.start = r_starts;
+        red.tok = r_toks;
+        red.gu_type = static_cast<int32_t>(kTypeNVFP4);
+        red.d_type = static_cast<int32_t>(kTypeNVFP4);
+        std::printf("\nRunning reduced batch (begin_reduced, k=%d)...\n", (int) k2);
+        if (api->begin_reduced == nullptr) {
+            std::fprintf(stderr, "begin_reduced is null\n");
+        } else if (api->begin_reduced(dev, &red, r_w, r_orig, k2, err_buf, sizeof(err_buf)) != 0) {
+            std::fprintf(stderr, "reduced begin failed: %s\n", err_buf);
+        } else {
+            const float* rows_red = nullptr;
+            if (api->finish(dev, &rows_red, err_buf, sizeof(err_buf)) != 0) {
+                std::fprintf(stderr, "reduced finish failed: %s\n", err_buf);
+            } else {
+                // CPU reference: weighted sum of the same three expert rows.
+                std::vector<float> red_cpu(static_cast<size_t>(2 * kNEmbd), 0.0f);
+                const float* tok_ptr[3] = {x.data(), x.data() + kNEmbd, x.data()};
+                const int blob_i[3] = {0, 0, 1};
+                const float entry_w[3] = {r_w[0], r_w[2], r_w[1]};
+                const int entry_t[3] = {0, 1, 0};
+                std::vector<float> one(static_cast<size_t>(kNEmbd));
+                for (int i = 0; i < 3; ++i) {
+                    cpu::compute_single_expert_ref(cpu_blobs[static_cast<size_t>(blob_i[i])], tok_ptr[i], kNEmbd,
+                                                   kNFFExp, kInkling2ActBeta, kInkling2ActLinearBeta, one.data());
+                    float* dst = red_cpu.data() + static_cast<size_t>(entry_t[i]) * static_cast<size_t>(kNEmbd);
+                    for (int64_t c = 0; c < kNEmbd; ++c) dst[c] += entry_w[i] * one[c];
+                }
+                float red_rel = 0.f;
+                int red_fail = 0;
+                pass_reduced = compare_arrays(rows_red, red_cpu.data(), red_cpu.size(), kNvfp4RelTol, red_rel, red_fail);
+                std::printf("reduced max_rel_err=%.6g failures=%d\n", red_rel, red_fail);
+                std::printf("%s reduced batch\n", pass_reduced ? "PASSED" : "FAILED");
+            }
+        }
+    }
     api->close(dev);
+
     const bool pass_q8 = run_q8_parity(*api, *gguf, err_buf, sizeof(err_buf));
     const bool pass_low = run_lowbit_matrix(*api, err_buf, sizeof(err_buf));
     dlclose(handle);
-    return (pass && pass_batch && pass_q8 && pass_low) ? 0 : 1;
+    return (pass && pass_batch && pass_reduced && pass_q8 && pass_low) ? 0 : 1;
 }
