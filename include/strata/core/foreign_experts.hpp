@@ -7,6 +7,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/expert_geom.hpp"
 #include "strata/core/expert_helper.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/helper/strata_helper_abi.h"
@@ -122,7 +123,7 @@ public:
     bool open(std::shared_ptr<HelperWorkerLibrary> lib, int device, const std::string& label, int slots,
               int64_t layers, int64_t experts, const std::vector<std::pair<int32_t, int32_t>>& ranked,
               const ExpertCache& primary, ExpertSource& source, std::vector<uint8_t>& claimed, std::string& err,
-              bool auto_size = false);
+              bool auto_size = false, ExpertGeom geom = {});
 
     /// Open and populate a helper worker using caller-supplied geometry and on-demand slot blob serialization
     /// (for non-Qwen architectures such as `inkling2_loop`).

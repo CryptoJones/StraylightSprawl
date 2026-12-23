@@ -14,19 +14,22 @@
 
 namespace strata::core {
 namespace {
-constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int64_t FF = strata::kernels::cpu::FF;
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * 10;
-
-// Small enough to copy as one pinned buffer per layer. The kernels read the
-// individual arrays through pointers into the same device allocation.
-struct RemoteMeta {
-    unsigned long long ptr[CAP];
-    int32_t start[CAP + 1];
-    int32_t dst[CAP];
-    int32_t tok[CAP];
-    int32_t count;
+struct RemoteMetaView {
+    unsigned long long* ptr;
+    int32_t* start;
+    int32_t* dst;
+    int32_t* tok;
+    int32_t* count;
 };
+
+RemoteMetaView remote_meta_view(void* base, int64_t cap) {
+    auto* ptr = static_cast<unsigned long long*>(base);
+    auto* start = reinterpret_cast<int32_t*>(ptr + cap);
+    auto* dst = start + (cap + 1);
+    auto* tok = dst + cap;
+    auto* count = tok + cap;
+    return {ptr, start, dst, tok, count};
+}
 
 struct DeviceScope {
     int previous = -1;
@@ -126,7 +129,8 @@ void RemoteExperts::close() {
 bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                          const std::vector<std::pair<int32_t, int32_t>>& ranked,
                          const ExpertCache& primary, ExpertSource& source,
-                         std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
+                         std::vector<uint8_t>& claimed, std::string& err, bool auto_size,
+                         ExpertGeom geom) {
     close();
     int count = 0;
     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
@@ -135,6 +139,15 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         err = "CUDA" + std::to_string(device) + " experts: need the device, ranked experts and positive slot count";
         return false;
     }
+    if (!geom.valid()) {
+        err = "CUDA" + std::to_string(device) + " experts: invalid expert geometry";
+        return false;
+    }
+    n_embd_ = geom.n_embd;
+    n_ff_ = geom.n_ff;
+    k_ = geom.k;
+    max_tokens_ = geom.max_tokens;
+    cap_ = geom.cap();
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
     device_ = device;
@@ -194,18 +207,18 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     }
 
     const size_t scratch = std::max<size_t>(
-        (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, FF),
-        strata::kernels::native_expert_scratch_bytes(CAP, FF));
-    const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
+        (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(cap_, n_embd_, n_ff_),
+        strata::kernels::native_expert_scratch_bytes(cap_, n_ff_));
+    const size_t meta_bytes = remote_meta_bytes(cap_) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
-        check(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
-        check(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
+        check(cudaHostAlloc((void**) &h_x_, (size_t) cap_ * n_embd_ * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
+        check(cudaHostAlloc((void**) &h_out_, (size_t) cap_ * n_embd_ * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
         check(cudaHostAlloc(&h_meta_, meta_bytes, cudaHostAllocPortable), "metadata staging", err, device) &&
-        check(cudaMalloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err, device) &&
-        check(cudaMalloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err, device) &&
-        check(cudaMalloc((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activation", err, device) &&
-        check(cudaMalloc((void**) &d_scales_, (size_t) CAP * (H / 32) * sizeof(float)), "activation scales", err, device) &&
+        check(cudaMalloc((void**) &d_x_, (size_t) cap_ * n_embd_ * sizeof(float)), "input", err, device) &&
+        check(cudaMalloc((void**) &d_out_, (size_t) cap_ * n_embd_ * sizeof(float)), "result", err, device) &&
+        check(cudaMalloc((void**) &d_q8_, (size_t) cap_ * (n_embd_ / 32) * 36), "activation", err, device) &&
+        check(cudaMalloc((void**) &d_scales_, (size_t) cap_ * (n_embd_ / 32) * sizeof(float)), "activation scales", err, device) &&
         check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
         check(cudaMalloc(&d_meta_, meta_bytes), "group metadata", err, device);
     if (!allocated) { close(); return false; }
@@ -220,21 +233,21 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                  cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
                  cudaHostGetDevicePointer((void**) &z_out_, h_out_, 0) == cudaSuccess;
     cudaGetLastError();
-    auto* meta = (RemoteMeta*) d_meta_;
-    d_ptr_ = meta->ptr;
-    d_start_ = meta->start;
-    d_dst_ = meta->dst;
-    d_tok_ = meta->tok;
-    d_count_ = &meta->count;
-    owned_.resize(CAP);
+    const RemoteMetaView view = remote_meta_view(d_meta_, cap_);
+    d_ptr_ = view.ptr;
+    d_start_ = view.start;
+    d_dst_ = view.dst;
+    d_tok_ = view.tok;
+    d_count_ = view.count;
+    owned_.resize((size_t) cap_);
     layers_present_.assign((size_t) layers, 0);
-    group_of_.resize(CAP);
-    group_id_.reserve(CAP);
-    ptr_.reserve(CAP);
-    start_.reserve(CAP + 1);
-    dst_.reserve(CAP);
-    tok_.reserve(CAP);
-    original_row_.reserve(CAP);
+    group_of_.resize((size_t) cap_);
+    group_id_.reserve((size_t) cap_);
+    ptr_.reserve((size_t) cap_);
+    start_.reserve((size_t) cap_ + 1);
+    dst_.reserve((size_t) cap_);
+    tok_.reserve((size_t) cap_);
+    original_row_.reserve((size_t) cap_);
     computed_ = 0;
     launched_layers_ = 0;
     returned_bytes_ = full_row_bytes_ = 0;
@@ -254,7 +267,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
     reduced_ = false;
-    if (n <= 0 || n > CAP || n_tok > strata::kernels::cpu::MAXT || k != 10 || layer < 0 ||
+    if (n <= 0 || n > cap_ || n_tok > max_tokens_ || k != k_ || layer < 0 ||
         (size_t) layer >= layers_present_.size() || device_ < 0) {
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
@@ -295,45 +308,45 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     start_.push_back((int32_t) dst_.size());
     // Private pinned buffers survive until this GPU has consumed them. The CPU
     // pool can write other output rows without a cross-device race.
-    std::memcpy(h_x_, x, (size_t) n_tok * H * sizeof(float));
-    auto* meta = (RemoteMeta*) h_meta_;
-    std::memcpy(meta->ptr, ptr_.data(), ptr_.size() * sizeof(ptr_[0]));
-    std::memcpy(meta->start, start_.data(), start_.size() * sizeof(start_[0]));
-    std::memcpy(meta->dst, dst_.data(), dst_.size() * sizeof(dst_[0]));
-    std::memcpy(meta->tok, tok_.data(), tok_.size() * sizeof(tok_[0]));
-    meta->count = (int32_t) group_id_.size();
+    std::memcpy(h_x_, x, (size_t) n_tok * n_embd_ * sizeof(float));
+    const RemoteMetaView meta = remote_meta_view(h_meta_, cap_);
+    std::memcpy(meta.ptr, ptr_.data(), ptr_.size() * sizeof(ptr_[0]));
+    std::memcpy(meta.start, start_.data(), start_.size() * sizeof(start_[0]));
+    std::memcpy(meta.dst, dst_.data(), dst_.size() * sizeof(dst_[0]));
+    std::memcpy(meta.tok, tok_.data(), tok_.size() * sizeof(tok_[0]));
+    *meta.count = (int32_t) group_id_.size();
     const bool reduce = remote_opt_ && remote_opt_->active();
-    if (reduce) remote_opt_->prepare(*this, meta + 1);
+    if (reduce) remote_opt_->prepare(*this, static_cast<uint8_t*>(h_meta_) + remote_meta_bytes(cap_));
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     groups_ = (int32_t) group_id_.size();
     const cudaStream_t s = stream_;
     const bool staged =
-        (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
-        check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
+        (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * n_embd_ * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
+        check(cudaMemcpyAsync(d_meta_, h_meta_, remote_meta_bytes(cap_) + (reduce ? remote_opt_->metadata_bytes() : 0),
                               cudaMemcpyHostToDevice, s), "copy group metadata", err, device_);
     if (!staged) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (lay.native) {
-        strata::kernels::quantize_q8_1_rows(zero_copy_ ? z_x_ : d_x_, n_tok, H, d_q8_, s);
+        strata::kernels::quantize_q8_1_rows(zero_copy_ ? z_x_ : d_x_, n_tok, n_embd_, d_q8_, s);
         const auto& fmt = lay.fmt[(size_t) layer];
         auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
         strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
     } else {
-        strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
+        strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * n_embd_, s);
         strata::kernels::moe_grouped_s2(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                         groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
     }
-    const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * H * sizeof(float);
+    const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * n_embd_ * sizeof(float);
     if (reduce) {
-        if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, err)) return false;
+        if (!remote_opt_->reduce(*this, static_cast<uint8_t*>(d_meta_) + remote_meta_bytes(cap_), err)) return false;
     } else if (!zero_copy_ && !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
                "copy results", err, device_)) return false;
     reduced_ = reduce;
     ++launched_layers_;
     returned_bytes_ += compact_bytes;
-    full_row_bytes_ += (uint64_t) n * H * sizeof(float);
+    full_row_bytes_ += (uint64_t) n * n_embd_ * sizeof(float);
     return true;
 }
 
@@ -349,7 +362,7 @@ bool RemoteExperts::finish(float* out, std::string& err, int32_t group) {
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
     if (was_reduced && remote_opt_) { remote_opt_->accumulate(*this); return true; }
     for (size_t i = 0; i < original_row_.size(); ++i)
-        std::memcpy(out + (size_t) original_row_[i] * H, h_out_ + i * H, (size_t) H * sizeof(float));
+        std::memcpy(out + (size_t) original_row_[i] * n_embd_, h_out_ + i * n_embd_, (size_t) n_embd_ * sizeof(float));
     return true;
 }
 

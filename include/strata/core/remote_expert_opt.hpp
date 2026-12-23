@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/core/expert_geom.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -21,6 +23,8 @@ public:
 
     void attach(RemoteExperts& remote);           // before RemoteExperts::open
     void attach_external(IExpertHelper& helper);  // external helper (e.g., ForeignExperts); never CUDA-touched
+    // Before any helper open(). Unbound init keeps the Qwen3.8 defaults.
+    void bind(const ExpertGeom& geom) { geom_ = geom; }
     bool init(std::string& err);                  // after all helper caches are open
     bool active() const { return weights_ != nullptr; }
     const float* weights() const { return weights_; }
@@ -40,7 +44,8 @@ public:
 
 private:
     friend class RemoteExperts;
-    static size_t metadata_bytes();
+    size_t metadata_bytes() const;
+    ExpertGeom geom_{};
     void prepare(const RemoteExperts& remote, void* metadata) const;
     bool reduce(RemoteExperts& remote, const void* metadata, std::string& err);
     void accumulate(const RemoteExperts& remote);

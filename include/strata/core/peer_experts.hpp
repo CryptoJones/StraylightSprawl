@@ -16,6 +16,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/expert_geom.hpp"
 #include "strata/core/expert_source.hpp"
 
 #include <cuda_runtime.h>
@@ -43,7 +44,7 @@ public:
     /// as fit in the card's free memory minus `reserve_mib` (`max_slots` > 0 caps the count).
     bool open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
               ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
-              std::string& err);
+              std::string& err, ExpertGeom geom = {});
     void close();
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
@@ -86,6 +87,11 @@ private:
     int device_ = -1;
     bool p2p_ = false;
     int64_t n_layers_ = 0, n_expert_ = 0;
+    int64_t n_embd_ = strata::kernels::cpu::H;
+    int64_t n_ff_ = strata::kernels::cpu::FF;
+    int64_t k_ = 10;
+    int64_t max_tokens_ = strata::kernels::cpu::MAXT;
+    int64_t cap_ = (int64_t) strata::kernels::cpu::MAXT * 10;
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1

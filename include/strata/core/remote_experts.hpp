@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/expert_geom.hpp"
 #include "strata/core/expert_helper.hpp"
 #include "strata/core/expert_source.hpp"
 
@@ -31,7 +32,8 @@ public:
     bool open(int device, int slots, int64_t layers, int64_t experts,
               const std::vector<std::pair<int32_t, int32_t>>& ranked,
               const ExpertCache& primary, ExpertSource& source,
-              std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false);
+              std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false,
+              ExpertGeom geom = {});
     void close();
 
     /// `kind` is the primary verifier's classification (-1 = CPU candidate),
@@ -71,6 +73,11 @@ private:
     bool reduced_ = false;
     int device_ = -1;
     int64_t n_expert_ = 0;
+    int64_t n_embd_ = strata::kernels::cpu::H;
+    int64_t n_ff_ = strata::kernels::cpu::FF;
+    int64_t k_ = 10;
+    int64_t max_tokens_ = strata::kernels::cpu::MAXT;
+    int64_t cap_ = (int64_t) strata::kernels::cpu::MAXT * 10;
     int32_t groups_ = 0;
     int64_t computed_ = 0;
     int64_t launched_layers_ = 0;

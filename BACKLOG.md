@@ -2,6 +2,14 @@
 
 Mirrors the open items in the [Issues tab](https://github.com/CryptoJones/StraylightSprawl/issues). Keep the two in sync.
 
+## [#22] Thread ExpertGeom through the helper open path
+
+**Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/22 · **Status:** resolved (fixed by PR #23) · **Found:** 2026-12-23 on ronin28.
+
+The generic helper path took `n_embd`, `n_ff`, `max_tokens`, and `k` from the Qwen3.8 constants in `expert.hpp`. `ExpertGeom` now carries that shape from `ModelGeometry` and the session `K` into `ForeignExperts`, `RemoteExperts`, `PeerExperts`, and `RemoteExpertOpt`. Defaults stay the Qwen3.8 pack (cap 80, ReduceMeta 640 bytes at `k=10`). The default `qwen4exp` guard accepts any positive `block_count` and `embedding_length`. Head counts stay 24/2. `n_ff` is not read from the GGUF. CPU Q2_0 kernels stay compile-time 2560. The SYCL copies were not threaded.
+
+CPU ctest: 46 passed, `expert_multi_test` skipped (no AVX-512). gfx1010 HIP compile of `strata_engine` and both helper libraries: 123/123, devices hidden. Paired N=1600 tie-break against a same-session `origin/main` control, same SDWA helper: control 4.94 and 4.00 tok/s (mean 4.47), P0 4.39 and 4.38 (mean 4.385), decode −1.9%, rep-1 tokens identical.
+
 ## [#20] perf(inkling2): quantize activations to Q8_1 and use dp4a/SDWA in HIP helper
 
 **Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/20 · **Status:** resolved (fixed by PR #21) · **Found:** 2026-12-23 on ronin28 (Inkling-2-Mini-UD-Q4_K_XL, Radeon Pro W5700 8 GB gfx1010).
