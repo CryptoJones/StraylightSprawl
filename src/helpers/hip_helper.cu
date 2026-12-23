@@ -79,6 +79,7 @@ struct strata_helper_device {
     // Independent launch slots: each has its own stream and staging buffers, so a slot may be in flight
     // while another is started or finished.  Slot 0 is the legacy begin()/finish() launch.
     static constexpr int32_t kSlots = 2;
+    static constexpr int32_t kFillStages = 4;
     struct LaunchSlot {
         cudaStream_t stream = nullptr;
         float* h_x = nullptr;                // pinned: max_tokens * n_embd
@@ -104,6 +105,10 @@ struct strata_helper_device {
         int32_t timed_tok = 0;
     };
     LaunchSlot slots[kSlots];
+    cudaStream_t fill_stream = nullptr;
+    uint8_t* h_fill[kFillStages] = {};
+    cudaEvent_t fill_ev[kFillStages] = {};
+    int32_t fill_next = 0;
     std::vector<uint8_t> staging;        // verify read-back
     // STRATA_HELPER_TIMING=1: per-launch phase times on stderr (events around the copies and the kernels)
     bool timing = false;
@@ -111,6 +116,7 @@ struct strata_helper_device {
 
 namespace {
 using LaunchSlot = strata_helper_device::LaunchSlot;
+constexpr int32_t kFillStages = strata_helper_device::kFillStages;
 
 size_t align256(size_t bytes) { return (bytes + 255) / 256 * 256; }
 
@@ -172,6 +178,7 @@ void release(strata_helper_device* d) {
     if (!d) return;
     DeviceScope scope(d->device);
     if (scope.ok) {
+        if (d->fill_stream) cudaStreamSynchronize(d->fill_stream);
         for (auto& s : d->slots)
             if (s.stream) cudaStreamSynchronize(s.stream);
         if (d->arena) cudaFree(d->arena);
@@ -191,6 +198,11 @@ void release(strata_helper_device* d) {
             for (cudaEvent_t& e : s.ev) if (e) cudaEventDestroy(e);
             if (s.stream) cudaStreamDestroy(s.stream);
         }
+        for (int32_t i = 0; i < kFillStages; ++i) {
+            if (d->h_fill[i]) cudaFreeHost(d->h_fill[i]);
+            if (d->fill_ev[i]) cudaEventDestroy(d->fill_ev[i]);
+        }
+        if (d->fill_stream) cudaStreamDestroy(d->fill_stream);
     }
     delete d;
 }
@@ -260,6 +272,13 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
         meta_layout((int64_t) CAP, s.dm, (uint8_t*) s.d_meta);
         meta_layout((int64_t) CAP, s.hm, (uint8_t*) s.h_meta);
     }
+    if (!check(cudaStreamCreateWithFlags(&d->fill_stream, cudaStreamNonBlocking), "fill stream", err, cap)) return 1;
+    const size_t max_slot = (size_t) *std::max_element(d->slot_bytes.begin(), d->slot_bytes.end());
+    for (int32_t i = 0; i < kFillStages; ++i) {
+        if (!check(cudaHostAlloc((void**) &d->h_fill[i], max_slot, cudaHostAllocPortable), "fill staging", err, cap) ||
+            !check(cudaEventCreate(&d->fill_ev[i]), "fill event", err, cap))
+            return 1;
+    }
     *out = d.release();
     return 0;
 }
@@ -270,14 +289,25 @@ bool slot_ok(const strata_helper_device* d, int32_t slot, int64_t bytes) {
     return d && slot >= 0 && (size_t) slot < d->slot_bytes.size() && bytes > 0 && bytes <= d->slot_bytes[(size_t) slot];
 }
 
+bool drain_fills(strata_helper_device* d, char* err, size_t cap) {
+    return !d->fill_stream || check(cudaStreamSynchronize(d->fill_stream), "fill drain", err, cap);
+}
+
 int w_fill_slot(strata_helper_device* d, int32_t slot, const uint8_t* blob, int64_t bytes, char* err, size_t cap) {
     if (!slot_ok(d, slot, bytes) || !blob) return fail(err, cap, std::string(kBackend) + " worker: fill of a bad slot or size");
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
     for (auto& s : d->slots)
         if (s.pending && !check(cudaStreamSynchronize(s.stream), "fill wait", err, cap)) return 1;
-    // blocking, from pageable host memory: the engine's arena is the CUDA runtime's, never registered here
-    return check(cudaMemcpy(d->arena + d->slot_off[(size_t) slot], blob, (size_t) bytes, cudaMemcpyHostToDevice), "fill", err, cap) ? 0 : 1;
+    // Pinned staging + async H2D: the engine can build the next blob while this one crosses the link.
+    const int32_t stage = d->fill_next++ % kFillStages;
+    if (!check(cudaEventSynchronize(d->fill_ev[stage]), "fill stage wait", err, cap)) return 1;
+    std::memcpy(d->h_fill[stage], blob, (size_t) bytes);
+    if (!check(cudaMemcpyAsync(d->arena + d->slot_off[(size_t) slot], d->h_fill[stage], (size_t) bytes,
+                               cudaMemcpyHostToDevice, d->fill_stream), "fill", err, cap) ||
+        !check(cudaEventRecord(d->fill_ev[stage], d->fill_stream), "fill event", err, cap))
+        return 1;
+    return 0;
 }
 
 int w_read_slot(strata_helper_device* d, int32_t slot, uint8_t* dst, int64_t bytes, char* err, size_t cap) {
@@ -286,6 +316,7 @@ int w_read_slot(strata_helper_device* d, int32_t slot, uint8_t* dst, int64_t byt
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
     for (auto& s : d->slots)
         if (s.pending && !check(cudaStreamSynchronize(s.stream), "read wait", err, cap)) return 1;
+    if (!drain_fills(d, err, cap)) return 1;
     return check(cudaMemcpy(dst, d->arena + d->slot_off[(size_t) slot], (size_t) bytes, cudaMemcpyDeviceToHost), "read", err, cap) ? 0 : 1;
 }
 
@@ -391,6 +422,7 @@ int launch_grouped(strata_helper_device* d, LaunchSlot& s, const strata_helper_l
     }
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
+    if (!drain_fills(d, err, cap)) return 1;
     const cudaStream_t stream = s.stream;
     if (d->timing) {
         s.stage_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_stage).count();
@@ -520,7 +552,8 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), kBackend,
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
-    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X | STRATA_HELPER_CAP_USED_PREFIX,
+    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X |
+    STRATA_HELPER_CAP_USED_PREFIX | STRATA_HELPER_CAP_ASYNC_FILL,
     w_begin_reduced,
     strata_helper_device::kSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
 };

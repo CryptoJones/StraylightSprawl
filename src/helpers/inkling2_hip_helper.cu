@@ -99,6 +99,7 @@ struct ExpertEntry {
 
 struct strata_helper_device {
     int device = -1;
+    static constexpr int32_t kFillStages = 4;
     int64_t n_embd = 0;
     int64_t n_ff_exp = 0;
     int64_t n_expert = 0;
@@ -114,6 +115,11 @@ struct strata_helper_device {
 
     // Streams and buffers
     cudaStream_t stream = nullptr;
+    cudaStream_t fill_stream = nullptr;
+    uint8_t* h_fill[kFillStages] = {};
+    float* h_fill_scales = nullptr;      // pinned: kFillStages * 2 floats
+    cudaEvent_t fill_ev[kFillStages] = {};
+    int32_t fill_next = 0;
     float* h_x = nullptr;                // pinned: max_tokens * n_embd
     uint8_t* h_q8_x = nullptr;           // pinned: max_tokens * (n_embd / 32) * 36
     float* h_out = nullptr;              // pinned: max_entries * n_embd (n_tok * n_embd when reduced)
@@ -155,6 +161,7 @@ struct strata_helper_device {
 };
 
 namespace {
+constexpr int32_t kFillStages = strata_helper_device::kFillStages;
 
 // Four waves, eight rows each: one launch covers every entry of every group.
 constexpr int kWaves = 4;
@@ -746,6 +753,7 @@ void release(strata_helper_device* d) {
     if (!d) return;
     DeviceScope scope(d->device);
     if (scope.ok) {
+        if (d->fill_stream) cudaStreamSynchronize(d->fill_stream);
         if (d->stream) cudaStreamSynchronize(d->stream);
         if (d->arena) cudaFree(d->arena);
         if (d->d_x) cudaFree(d->d_x);
@@ -766,8 +774,14 @@ void release(strata_helper_device* d) {
         if (d->h_entries) cudaFreeHost(d->h_entries);
         if (d->h_red_row) cudaFreeHost(d->h_red_row);
         if (d->h_red_w) cudaFreeHost(d->h_red_w);
+        if (d->h_fill_scales) cudaFreeHost(d->h_fill_scales);
+        for (int32_t i = 0; i < kFillStages; ++i) {
+            if (d->h_fill[i]) cudaFreeHost(d->h_fill[i]);
+            if (d->fill_ev[i]) cudaEventDestroy(d->fill_ev[i]);
+        }
         for (cudaEvent_t& e : d->ev) if (e) cudaEventDestroy(e);
         if (d->stream) cudaStreamDestroy(d->stream);
+        if (d->fill_stream) cudaStreamDestroy(d->fill_stream);
     }
     delete d;
 }
@@ -852,6 +866,17 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
 
     if (!ok) return 1;
 
+    if (!check(cudaStreamCreateWithFlags(&d->fill_stream, cudaStreamNonBlocking), "fill stream", err, cap) ||
+        !check(cudaHostAlloc((void**) &d->h_fill_scales, (size_t) kFillStages * 2 * sizeof(float),
+                             cudaHostAllocPortable), "fill scale staging", err, cap))
+        return 1;
+    const size_t max_slot = (size_t) *std::max_element(d->slot_bytes.begin(), d->slot_bytes.end());
+    for (int32_t i = 0; i < kFillStages; ++i) {
+        if (!check(cudaHostAlloc((void**) &d->h_fill[i], max_slot, cudaHostAllocPortable), "fill staging", err, cap) ||
+            !check(cudaEventCreate(&d->fill_ev[i]), "fill event", err, cap))
+            return 1;
+    }
+
     std::vector<float> ones(static_cast<size_t>(p->n_slots) * 2, 1.0f);
     if (!check(cudaMemcpy(d->d_slot_scales, ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice),
                "init slot scales", err, cap))
@@ -890,25 +915,40 @@ bool slot_ok(const strata_helper_device* d, int32_t slot, int64_t bytes) {
     return d && slot >= 0 && (size_t) slot < d->slot_bytes.size() && bytes > 0 && bytes <= d->slot_bytes[(size_t) slot];
 }
 
+bool drain_fills(strata_helper_device* d, char* err, size_t cap) {
+    return !d->fill_stream || check(cudaStreamSynchronize(d->fill_stream), "fill drain", err, cap);
+}
+
 int w_fill_slot(strata_helper_device* d, int32_t slot, const uint8_t* blob, int64_t bytes, char* err, size_t cap) {
     if (!slot_ok(d, slot, bytes) || !blob) return fail(err, cap, std::string(kBackend) + " worker: fill of a bad slot or size");
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
-    if (!check(cudaMemcpy(d->arena + d->slot_off[(size_t) slot], blob, (size_t) bytes, cudaMemcpyHostToDevice), "fill", err, cap))
+    if (d->pending && !check(cudaStreamSynchronize(d->stream), "fill wait", err, cap)) return 1;
+    // Pinned staging + async H2D: the engine can build the next blob while this one crosses the link.
+    const int32_t stage = d->fill_next++ % kFillStages;
+    if (!check(cudaEventSynchronize(d->fill_ev[stage]), "fill stage wait", err, cap)) return 1;
+    std::memcpy(d->h_fill[stage], blob, (size_t) bytes);
+    if (!check(cudaMemcpyAsync(d->arena + d->slot_off[(size_t) slot], d->h_fill[stage], (size_t) bytes,
+                               cudaMemcpyHostToDevice, d->fill_stream), "fill", err, cap))
         return 1;
-    d->filled_bytes[static_cast<size_t>(slot)] = bytes;
     // Companion scales sit after the weight bytes. Upload them once; launches read the device copy.
     // Match the blob size exactly. A Q8_0 expert is larger than NVFP4, and a >= test would
     // treat Q8_0 weight bytes at the NVFP4 boundary as the F32 scale pair.
-    float scales[2] = {1.0f, 1.0f};
+    float* scales = d->h_fill_scales + (size_t) stage * 2;
+    scales[0] = scales[1] = 1.0f;
+    constexpr size_t kScaleBytes = 2 * sizeof(float);
     const size_t nv_bytes = strata::inkling2::nvfp4_expert_blob_bytes(d->n_embd, d->n_ff_exp);
     const size_t q8_bytes = strata::inkling2::q8_0_expert_blob_bytes(d->n_embd, d->n_ff_exp);
-    if (static_cast<size_t>(bytes) == nv_bytes + sizeof scales)
-        std::memcpy(scales, blob + nv_bytes, sizeof scales);
-    else if (static_cast<size_t>(bytes) == q8_bytes + sizeof scales)
-        std::memcpy(scales, blob + q8_bytes, sizeof scales);
-    return check(cudaMemcpy(d->d_slot_scales + static_cast<size_t>(slot) * 2, scales, sizeof scales, cudaMemcpyHostToDevice),
-                 "slot scales", err, cap) ? 0 : 1;
+    if (static_cast<size_t>(bytes) == nv_bytes + kScaleBytes)
+        std::memcpy(scales, d->h_fill[stage] + nv_bytes, kScaleBytes);
+    else if (static_cast<size_t>(bytes) == q8_bytes + kScaleBytes)
+        std::memcpy(scales, d->h_fill[stage] + q8_bytes, kScaleBytes);
+    if (!check(cudaMemcpyAsync(d->d_slot_scales + static_cast<size_t>(slot) * 2, scales, kScaleBytes,
+                               cudaMemcpyHostToDevice, d->fill_stream), "slot scales", err, cap) ||
+        !check(cudaEventRecord(d->fill_ev[stage], d->fill_stream), "fill event", err, cap))
+        return 1;
+    d->filled_bytes[static_cast<size_t>(slot)] = bytes;
+    return 0;
 }
 
 int w_read_slot(strata_helper_device* d, int32_t slot, uint8_t* dst, int64_t bytes, char* err, size_t cap) {
@@ -916,6 +956,7 @@ int w_read_slot(strata_helper_device* d, int32_t slot, uint8_t* dst, int64_t byt
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
     if (d->pending && !check(cudaStreamSynchronize(d->stream), "read wait", err, cap)) return 1;
+    if (!drain_fills(d, err, cap)) return 1;
     return check(cudaMemcpy(dst, d->arena + d->slot_off[(size_t) slot], (size_t) bytes, cudaMemcpyDeviceToHost), "read", err, cap) ? 0 : 1;
 }
 
@@ -1026,6 +1067,7 @@ int launch_impl(strata_helper_device* d, const strata_helper_launch* L, const fl
 
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
+    if (!drain_fills(d, err, cap)) return 1;
 
     if (d->timing) {
         d->stage_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_stage).count();
@@ -1145,7 +1187,8 @@ const strata_helper_api kApi = {
     w_begin,
     w_finish,
     w_gib,
-    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_Q8_1_X | STRATA_HELPER_CAP_USED_PREFIX,
+    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_Q8_1_X | STRATA_HELPER_CAP_USED_PREFIX |
+    STRATA_HELPER_CAP_ASYNC_FILL,
     w_begin_reduced,
 };
 

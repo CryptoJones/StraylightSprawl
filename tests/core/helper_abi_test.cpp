@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
           "cpu-reference CAP_PIPELINE and slot functions populated");
     check((lib->caps() & STRATA_HELPER_CAP_Q8_1_X) != 0, "cpu-reference CAP_Q8_1_X");
     check((lib->caps() & STRATA_HELPER_CAP_USED_PREFIX) != 0, "cpu-reference CAP_USED_PREFIX");
+    check((lib->caps() & STRATA_HELPER_CAP_ASYNC_FILL) != 0, "cpu-reference CAP_ASYNC_FILL");
     check(api.device_count() == 1, "one device");
     double free_gib = 0;
     check(strata::core::ForeignExperts::preflight(*lib, 0, free_gib, err), "preflight device 0");

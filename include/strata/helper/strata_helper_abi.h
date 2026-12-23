@@ -93,7 +93,9 @@ typedef struct strata_helper_api {
                 char* err, size_t cap);
     void (*close)(strata_helper_device* dev);
 
-    /* Blocking: copy `bytes` of `host_blob` into `slot`. */
+    /* Copy `bytes` of `host_blob` into `slot`.  With STRATA_HELPER_CAP_ASYNC_FILL the worker stages the
+     * blob in pinned memory and queues the H2D on its fill stream; verify_slot(), read_slot() and begin()
+     * order against that stream before they touch the arena. */
     int (*fill_slot)(strata_helper_device* dev, int32_t slot, const uint8_t* host_blob, int64_t bytes,
                      char* err, size_t cap);
     /* Blocking: read `slot` back and compare with `host_blob` byte for byte; non-zero if they differ. */

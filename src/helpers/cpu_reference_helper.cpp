@@ -67,6 +67,8 @@ struct Launch {
 struct strata_helper_device {
     std::vector<Slot> slots;
     std::vector<Launch> launches;
+    struct PendingFill { int32_t slot; std::vector<uint8_t> bytes; };
+    std::vector<PendingFill> fills;
     int64_t total = 0;
     int64_t n_embd = 0, n_ff = 0, max_entries = 0, max_tokens = 0;
     bool native = false;
@@ -122,7 +124,17 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
     return 0;
 }
 
-void w_close(strata_helper_device* dev) { delete dev; }
+// The CPU worker's "fill stream": queued blobs become visible to a verify, read or launch in order,
+// exactly as the GPU workers' pinned async fills do once their fill stream is drained.
+void apply_fills(strata_helper_device* dev) {
+    if (!dev) return;
+    for (auto& f : dev->fills)
+        if (f.slot >= 0 && (size_t) f.slot < dev->slots.size())
+            std::memcpy(dev->slots[(size_t) f.slot].bytes.get(), f.bytes.data(), f.bytes.size());
+    dev->fills.clear();
+}
+
+void w_close(strata_helper_device* dev) { apply_fills(dev); delete dev; }
 
 bool slot_ok(const strata_helper_device* dev, int32_t slot, int64_t bytes) {
     return dev && slot >= 0 && (size_t) slot < dev->slots.size() && bytes > 0 && bytes <= dev->slots[(size_t) slot].size;
@@ -130,12 +142,13 @@ bool slot_ok(const strata_helper_device* dev, int32_t slot, int64_t bytes) {
 
 int w_fill_slot(strata_helper_device* dev, int32_t slot, const uint8_t* blob, int64_t bytes, char* err, size_t cap) {
     if (!slot_ok(dev, slot, bytes) || !blob) return fail(err, cap, "cpu-reference: fill of a bad slot or size");
-    std::memcpy(dev->slots[(size_t) slot].bytes.get(), blob, (size_t) bytes);
+    dev->fills.push_back({slot, std::vector<uint8_t>(blob, blob + bytes)});
     return 0;
 }
 
 int w_verify_slot(strata_helper_device* dev, int32_t slot, const uint8_t* blob, int64_t bytes, char* err, size_t cap) {
     if (!slot_ok(dev, slot, bytes) || !blob) return fail(err, cap, "cpu-reference: verify of a bad slot or size");
+    apply_fills(dev);
     const uint8_t* have = dev->slots[(size_t) slot].bytes.get();
     for (int64_t i = 0; i < bytes; ++i)
         if (have[i] != blob[i]) return fail(err, cap, "cpu-reference: slot " + std::to_string(slot) + " differs at byte " + std::to_string(i), 2);
@@ -144,6 +157,7 @@ int w_verify_slot(strata_helper_device* dev, int32_t slot, const uint8_t* blob, 
 
 int w_read_slot(strata_helper_device* dev, int32_t slot, uint8_t* dst, int64_t bytes, char* err, size_t cap) {
     if (!slot_ok(dev, slot, bytes) || !dst) return fail(err, cap, "cpu-reference: read of a bad slot or size");
+    apply_fills(dev);
     std::memcpy(dst, dev->slots[(size_t) slot].bytes.get(), (size_t) bytes);
     return 0;
 }
@@ -207,6 +221,7 @@ Launch* launch_of(strata_helper_device* dev, int32_t slot) {
 
 int begin_impl(strata_helper_device* dev, Launch& s, const strata_helper_launch* L, char* err, size_t cap) {
     if (!dev || !L) return fail(err, cap, "cpu-reference: bad begin arguments");
+    apply_fills(dev);
     if (L->n_entries < 0 || L->n_entries > dev->max_entries || L->n_tok <= 0 || L->n_tok > dev->max_tokens ||
         (!L->x && !L->q8_x))
         return fail(err, cap, "cpu-reference: a launch outside the opened bounds");
@@ -333,7 +348,8 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), "cpu-reference",
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
-    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X | STRATA_HELPER_CAP_USED_PREFIX,
+    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X |
+    STRATA_HELPER_CAP_USED_PREFIX | STRATA_HELPER_CAP_ASYNC_FILL,
     w_begin_reduced,
     kPipelineSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
 };
