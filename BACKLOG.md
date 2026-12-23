@@ -2,6 +2,12 @@
 
 Mirrors the open items in the [Issues tab](https://github.com/CryptoJones/StraylightSprawl/issues). Keep the two in sync.
 
+## [#14] hip(rdna1): gate SDWA dp4a for gfx1010/gfx1011 behind STRATA_RDNA1_SDWA_DOT
+
+**Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/14 · **Status:** resolved (fixed by PR #15) · **Found:** 2026-12-23 on ronin28 (Radeon Pro W5700 8 GB gfx1010).
+
+Extends the SDWA `v_mul_i32_i24` / `v_add3_u32` `dp4a()` gate in `include/strata/hip_compat/intrinsics.hpp` from `__gfx1012__`-only to include `__gfx1010__` and `__gfx1011__` behind opt-in CMake option `STRATA_RDNA1_SDWA_DOT` (default `OFF` in `cmake/hip_backend.cmake`), keeping `_strata_hip_unvalidated` and `CMakeLists.txt` `STRATA_VENDOR_INKLING2_HIP_ARCHS` (`"gfx1030"`) unchanged. Verified CPU `ctest`, `gfx1010`/`gfx1011` builds, and W5700 parity (`hip_intrinsics` + `inkling2_hip_helper_parity` ON vs OFF).
+
 ## [#13] inkling2 HIP helper ships caps=0 / begin_reduced=nullptr — no D2H reduction over Thunderbolt
 
 **Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/13 · **Status:** closed (fixed by this PR) · **Found:** 2026-12-22 on ronin28 (Inkling-2-Mini-UD-Q4_K_XL, RTX 4060 8 GB + Radeon Pro W5700 8 GB over Thunderbolt3, 32 GB RAM).

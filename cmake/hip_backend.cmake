@@ -91,6 +91,10 @@ option(STRATA_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on 
 if(STRATA_GFX1012_PORTABLE_DOT)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_PORTABLE_DOT=1)
 endif()
+option(STRATA_RDNA1_SDWA_DOT "Use the SDWA signed-byte dot4 sequence on gfx1010 and gfx1011" OFF)
+if(STRATA_RDNA1_SDWA_DOT)
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_RDNA1_SDWA_DOT=1)
+endif()
 # #313: the RDNA3 WMMA GEMM's intrinsics only compile for gfx11 targets and the host pass does not define
 # __gfx11xx__, so the build supplies the macro for gfx11 configs (the kernels also gate on the device at runtime)
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")

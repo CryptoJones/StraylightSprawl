@@ -27,11 +27,14 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
     // signed x signed byte products accumulated modulo 2^32, no clamp.
     return __builtin_amdgcn_sdot4(a, b, c, false);
-#elif defined(__gfx1012__) && !defined(STRATA_GFX1012_PORTABLE_DOT)
+#elif (defined(__gfx1012__) && !defined(STRATA_GFX1012_PORTABLE_DOT)) || \
+      ((defined(__gfx1010__) || defined(__gfx1011__)) && defined(STRATA_RDNA1_SDWA_DOT))
     // RDNA1 has no native signed dot4. SDWA selects and sign-extends byte
     // operands directly, avoiding separate shift/mask/sign-extension work.
     // Adapted from pinned llama.cpp ggml-cuda/common.cuh (MIT; see
     // third_party/ggml/LICENSE), same modulo-2^32 accumulation contract.
+    // gfx1012 enables SDWA by default (disable with STRATA_GFX1012_PORTABLE_DOT);
+    // gfx1010/gfx1011 keep the scalar fallback unless STRATA_RDNA1_SDWA_DOT is enabled.
     int lo, hi;
     asm("v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0\n"
         "v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1\n"
