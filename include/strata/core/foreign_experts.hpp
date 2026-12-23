@@ -28,6 +28,10 @@ class HelperWorkerLibrary {
 public:
     using BeginReducedFn = int (*)(strata_helper_device*, const strata_helper_launch*, const float*,
                                    const int32_t*, int32_t, char*, size_t);
+    using BeginSlotFn = int (*)(strata_helper_device*, int32_t, const strata_helper_launch*, char*, size_t);
+    using BeginReducedSlotFn = int (*)(strata_helper_device*, int32_t, const strata_helper_launch*, const float*,
+                                       const int32_t*, int32_t, char*, size_t);
+    using FinishSlotFn = int (*)(strata_helper_device*, int32_t, const float**, char*, size_t);
     ~HelperWorkerLibrary();
     HelperWorkerLibrary(const HelperWorkerLibrary&) = delete;
     HelperWorkerLibrary& operator=(const HelperWorkerLibrary&) = delete;
@@ -39,6 +43,15 @@ public:
     uint32_t caps() const { return caps_; }
     bool supports_reduce() const { return (caps_ & STRATA_HELPER_CAP_REDUCE) != 0 && begin_reduced_ != nullptr; }
     BeginReducedFn begin_reduced_fn() const { return begin_reduced_; }
+    bool supports_pipeline() const {
+        return (caps_ & STRATA_HELPER_CAP_PIPELINE) != 0 && pipeline_slots_ >= 2 &&
+               begin_slot_ != nullptr && begin_reduced_slot_ != nullptr && finish_slot_ != nullptr &&
+               supports_reduce();
+    }
+    int32_t pipeline_slots() const { return pipeline_slots_; }
+    BeginSlotFn begin_slot_fn() const { return begin_slot_; }
+    BeginReducedSlotFn begin_reduced_slot_fn() const { return begin_reduced_slot_; }
+    FinishSlotFn finish_slot_fn() const { return finish_slot_; }
 
 private:
     HelperWorkerLibrary() = default;
@@ -46,6 +59,10 @@ private:
     const strata_helper_api* api_ = nullptr;
     uint32_t caps_ = 0;
     BeginReducedFn begin_reduced_ = nullptr;
+    int32_t pipeline_slots_ = 0;
+    BeginSlotFn begin_slot_ = nullptr;
+    BeginReducedSlotFn begin_reduced_slot_ = nullptr;
+    FinishSlotFn finish_slot_ = nullptr;
     std::string path_;
 };
 
@@ -120,7 +137,7 @@ public:
 
     std::string label() const override { return label_; }
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
-               const int32_t* primary_res, std::string& err) override;
+               const int32_t* primary_res, std::string& err, int32_t group = 0) override;
     bool owns(int64_t index) const override { return owned_[(size_t) index] != 0; }
     /// In shadow mode (set_shadow) the worker's experts steer nothing: the GPU plan counts them as CPU misses (the
     /// PCIe share and the plan are the run's without the worker), so this answers false; begin() still claims the
@@ -132,8 +149,9 @@ public:
     bool shadow() const { return shadow_; }
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; }
     bool supports_reduce() const { return lib_ && lib_->supports_reduce(); }
+    bool supports_pipeline() const override { return lib_ && lib_->supports_pipeline(); }
     bool reduced_launch() const override { return reduced_; }
-    bool finish(float* out, std::string& err) override;
+    bool finish(float* out, std::string& err, int32_t group = 0) override;
     int64_t resident() const override { return table_.resident(); }
     int64_t computed() const override { return computed_; }
     int64_t launched_layers() const override { return launched_layers_; }
@@ -164,6 +182,13 @@ public:
 
 private:
     bool call_failed(int rc, const char* what, std::string& err) const;
+    struct Launch {
+        bool active = false;
+        bool reduced = false;
+        int32_t n_tok = 0;
+        std::vector<uint8_t> owned;
+        std::vector<int32_t> original_row;
+    };
 
     std::shared_ptr<HelperWorkerLibrary> lib_;
     strata_helper_device* dev_ = nullptr;
@@ -195,6 +220,7 @@ private:
     bool launched_ = false;
     bool reduced_ = false;
     int32_t n_tok_ = 0;
+    std::vector<Launch> piped_;  ///< pipelined groups 1 .. pipeline_slots-1, indexed by group-1
 };
 
 }  // namespace strata::core

@@ -78,6 +78,14 @@ std::unique_ptr<HelperWorkerLibrary> HelperWorkerLibrary::load(const std::string
         lib->caps_ = api->caps;
     if (api->struct_size >= offsetof(strata_helper_api, begin_reduced) + sizeof(api->begin_reduced))
         lib->begin_reduced_ = api->begin_reduced;
+    if (api->struct_size >= offsetof(strata_helper_api, pipeline_slots) + sizeof(api->pipeline_slots))
+        lib->pipeline_slots_ = api->pipeline_slots;
+    if (api->struct_size >= offsetof(strata_helper_api, begin_slot) + sizeof(api->begin_slot))
+        lib->begin_slot_ = api->begin_slot;
+    if (api->struct_size >= offsetof(strata_helper_api, begin_reduced_slot) + sizeof(api->begin_reduced_slot))
+        lib->begin_reduced_slot_ = api->begin_reduced_slot;
+    if (api->struct_size >= offsetof(strata_helper_api, finish_slot) + sizeof(api->finish_slot))
+        lib->finish_slot_ = api->finish_slot;
     return lib;
 }
 
@@ -156,6 +164,7 @@ void ForeignExperts::close() {
     launched_ = false;
     reduced_ = false;
     n_tok_ = 0;
+    piped_.clear();
     lib_.reset();
 }
 
@@ -410,13 +419,25 @@ int32_t ForeignExperts::primary_slot(int64_t layer, int32_t expert) const {
 }
 
 bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                           const int32_t* kind, const int32_t* primary_res, std::string& err) {
+                           const int32_t* kind, const int32_t* primary_res, std::string& err, int32_t group) {
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
     launched_ = false;
     reduced_ = false;
     n_tok_ = 0;
+    if (group < 0 || (group > 0 && (!supports_pipeline() || group >= lib_->pipeline_slots()))) {
+        err = label_ + " experts: worker has no independent launch slot " + std::to_string(group);
+        return false;
+    }
+    if (group > 0 && (size_t) (group - 1) < piped_.size() && piped_[(size_t) (group - 1)].active) {
+        err = label_ + " experts: launch slot " + std::to_string(group) + " is already in flight";
+        return false;
+    }
+    if (group > 0) {
+        if (piped_.size() < (size_t) group) piped_.resize((size_t) group);
+        piped_[(size_t) (group - 1)] = Launch{};   // this group's layer: no launch unless entries are claimed
+    }
     if (n <= 0 || n > cap_ || n_tok > max_tokens_ || k != k_ || layer < 0 || layer >= table_.n_layers() ||
         dev_ == nullptr) {
         err = label_ + " experts: invalid layer, routing width or window size";
@@ -500,14 +521,31 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
         }
     }
     const bool reduce = remote_opt_ && remote_opt_->active() && !shadow_ && supports_reduce();
-    const int rc = reduce
-        ? lib_->begin_reduced_fn()(dev_, &launch, remote_opt_->weights(), original_row_.data(),
-                                   (int32_t) k, errbuf_, sizeof errbuf_)
-        : lib_->api().begin(dev_, &launch, errbuf_, sizeof errbuf_);
+    int rc;
+    if (group == 0) {
+        rc = reduce
+            ? lib_->begin_reduced_fn()(dev_, &launch, remote_opt_->weights(), original_row_.data(),
+                                       (int32_t) k, errbuf_, sizeof errbuf_)
+            : lib_->api().begin(dev_, &launch, errbuf_, sizeof errbuf_);
+    } else {
+        rc = reduce
+            ? lib_->begin_reduced_slot_fn()(dev_, group, &launch, remote_opt_->weights(), original_row_.data(),
+                                            (int32_t) k, errbuf_, sizeof errbuf_)
+            : lib_->begin_slot_fn()(dev_, group, &launch, errbuf_, sizeof errbuf_);
+    }
     if (call_failed(rc, reduce ? "begin_reduced" : "begin", err)) return false;
-    launched_ = true;
     reduced_ = reduce;
-    n_tok_ = (int32_t) n_tok;
+    if (group == 0) {
+        launched_ = true;
+        n_tok_ = (int32_t) n_tok;
+    } else {
+        Launch& rec = piped_[(size_t) (group - 1)];
+        rec.active = true;
+        rec.reduced = reduce;
+        rec.n_tok = (int32_t) n_tok;
+        rec.owned = owned_;
+        rec.original_row = original_row_;
+    }
     ++launched_layers_;
     const uint64_t compact = (uint64_t) (reduce ? n_tok : (int64_t) tok_.size()) * (uint64_t) n_embd_ * sizeof(float);
     returned_bytes_ += compact;
@@ -515,25 +553,39 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
     return true;
 }
 
-bool ForeignExperts::finish(float* out, std::string& err) {
-    if (!launched_) return true;
-    launched_ = false;
-    const bool was_reduced = reduced_;
+bool ForeignExperts::finish(float* out, std::string& err, int32_t group) {
+    const bool piped = group > 0;
+    if (piped && (!supports_pipeline() || group >= lib_->pipeline_slots() ||
+                  (size_t) (group - 1) >= piped_.size() || !piped_[(size_t) (group - 1)].active)) {
+        if (!supports_pipeline() || group >= lib_->pipeline_slots() || (size_t) (group - 1) >= piped_.size()) {
+            err = label_ + " experts: finish of an unsupported launch slot " + std::to_string(group);
+            return false;
+        }
+        return true;   // the group claimed no entries; nothing was launched
+    }
+    if (!piped && !launched_) return true;
+    Launch* rec = piped ? &piped_[(size_t) (group - 1)] : nullptr;
+    const bool was_reduced = piped ? rec->reduced : reduced_;
+    if (piped) rec->active = false;
+    else launched_ = false;
     reduced_ = false;
     const auto w0 = std::chrono::steady_clock::now();
     const float* rows = nullptr;
-    const int rc = lib_->api().finish(dev_, &rows, errbuf_, sizeof errbuf_);
+    const int rc = piped ? lib_->finish_slot_fn()(dev_, group, &rows, errbuf_, sizeof errbuf_)
+                         : lib_->api().finish(dev_, &rows, errbuf_, sizeof errbuf_);
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
     if (call_failed(rc, "finish", err)) return false;
     if (!rows) { err = label_ + " experts: finish returned no rows"; return false; }
     if (was_reduced) {
         if (!remote_opt_) { err = label_ + " experts: reduced finish without RemoteExpertOpt"; return false; }
-        remote_opt_->accumulate_host(rows, n_tok_, owned_.data());
+        remote_opt_->accumulate_host(rows, piped ? rec->n_tok : n_tok_,
+                                     piped ? rec->owned.data() : owned_.data());
         return true;
     }
     const size_t H = (size_t) n_embd_;
-    for (size_t i = 0; i < original_row_.size(); ++i)
-        std::memcpy(out + (size_t) original_row_[i] * H, rows + i * H, H * sizeof(float));
+    const std::vector<int32_t>& orig = piped ? rec->original_row : original_row_;
+    for (size_t i = 0; i < orig.size(); ++i)
+        std::memcpy(out + (size_t) orig[i] * H, rows + i * H, H * sizeof(float));
     return true;
 }
 

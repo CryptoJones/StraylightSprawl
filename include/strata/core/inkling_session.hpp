@@ -151,7 +151,8 @@ private:
                                 std::string& err) const;
     bool admit_primary_expert(int32_t phys_block, int32_t expert, void* stream, std::string& err);
     bool adapt_primary_cache(void* stream, std::string& err);
-    bool eval_moe(const PhysBlockWeights& pb, int32_t phys_block, int n_tokens, void* stream, std::string& err);
+    bool eval_moe(const PhysBlockWeights& pb, int32_t phys_block, int n_tokens, void* stream, std::string& err,
+                  bool moe_in_staged = false);
     bool eval_moe_cpu(const PhysBlockWeights& pb, int n_tokens, const std::vector<uint8_t>& skip_mask,
                       std::string& err);
 

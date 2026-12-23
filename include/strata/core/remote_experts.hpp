@@ -39,13 +39,13 @@ public:
     std::string label() const override { return "CUDA" + std::to_string(device_); }
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                int64_t k, const int32_t* kind, const int32_t* primary_res,
-               std::string& err) override;
+               std::string& err, int32_t group = 0) override;
     bool owns(int64_t index) const override { return owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const override { return cache_.slot_of(layer, expert) >= 0; }
     bool reduced_launch() const override { return reduced_; }
     bool optimized_decode() const { return remote_opt_ != nullptr; }
-    bool finish(float* out, std::string& err) override;
+    bool finish(float* out, std::string& err, int32_t group = 0) override;
     int64_t resident() const override { return cache_.resident(); }
     int64_t computed() const override { return computed_; }
     int64_t launched_layers() const override { return launched_layers_; }
