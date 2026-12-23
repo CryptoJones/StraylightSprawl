@@ -162,6 +162,12 @@ int w_device_name(int device, char* name, size_t cap) {
     return 0;
 }
 
+int w_device_pci_bus_id(int device, char* bus_id, size_t cap) {
+    if (!bus_id || cap == 0) return 1;
+    if (cudaDeviceGetPCIBusId(bus_id, (int) cap, device) != cudaSuccess) { cudaGetLastError(); return 1; }
+    return 0;
+}
+
 int w_preflight(int device, double* free_gib, char* err, size_t cap) {
     int n = 0;
     if (!check(cudaGetDeviceCount(&n), "cudaGetDeviceCount", err, cap)) return 1;
@@ -556,6 +562,7 @@ const strata_helper_api kApi = {
     STRATA_HELPER_CAP_USED_PREFIX | STRATA_HELPER_CAP_ASYNC_FILL,
     w_begin_reduced,
     strata_helper_device::kSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
+    w_device_pci_bus_id,
 };
 }  // namespace
 

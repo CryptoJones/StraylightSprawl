@@ -7,6 +7,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/inkling_ops.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/program/decode_defaults.hpp"
 
 #include <cuda_runtime.h>
 
@@ -677,6 +678,9 @@ bool InklingSession::adapt_primary_cache(void* stream, std::string& err) {
     std::vector<std::pair<float, int32_t>> cands, victims;
     const int64_t ne = geom_.n_expert;
 
+    const bool disjoint_adapt = strata::program::decode_defaults::disjoint_adapt_default_ok(
+        std::getenv("STRATA_DISJOINT_ADAPT"), foreign_ != nullptr && foreign_->shadow());
+
     for (int32_t b = 0; b < (int32_t) geom_.n_phys; ++b) {
         if (!layer_free_slots_[(size_t) b].empty() || layer_resident_experts_[(size_t) b].empty()) continue;
         cands.clear();
@@ -685,7 +689,8 @@ bool InklingSession::adapt_primary_cache(void* stream, std::string& err) {
         for (int32_t e = 0; e < (int32_t) ne; ++e) {
             const float u = expert_heat_[base + (size_t) e];
             if (primary_res_[base + (size_t) e] >= 0) victims.emplace_back(u, e);
-            else if (u >= 2.0f) cands.emplace_back(u, e);
+            else if (u >= 2.0f && !(disjoint_adapt && foreign_ != nullptr && foreign_->holds(b, e)))
+                cands.emplace_back(u, e);
         }
         const size_t n = std::min(cands.size(), victims.size());
         if (n == 0) continue;

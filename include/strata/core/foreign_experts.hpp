@@ -33,6 +33,7 @@ public:
     using BeginReducedSlotFn = int (*)(strata_helper_device*, int32_t, const strata_helper_launch*, const float*,
                                        const int32_t*, int32_t, char*, size_t);
     using FinishSlotFn = int (*)(strata_helper_device*, int32_t, const float**, char*, size_t);
+    using DevicePciBusIdFn = int (*)(int, char*, size_t);
     ~HelperWorkerLibrary();
     HelperWorkerLibrary(const HelperWorkerLibrary&) = delete;
     HelperWorkerLibrary& operator=(const HelperWorkerLibrary&) = delete;
@@ -53,6 +54,7 @@ public:
     BeginSlotFn begin_slot_fn() const { return begin_slot_; }
     BeginReducedSlotFn begin_reduced_slot_fn() const { return begin_reduced_slot_; }
     FinishSlotFn finish_slot_fn() const { return finish_slot_; }
+    bool device_pci_bus_id(int device, std::string& bus_id) const;
 
 private:
     HelperWorkerLibrary() = default;
@@ -64,6 +66,7 @@ private:
     BeginSlotFn begin_slot_ = nullptr;
     BeginReducedSlotFn begin_reduced_slot_ = nullptr;
     FinishSlotFn finish_slot_ = nullptr;
+    DevicePciBusIdFn device_pci_bus_id_ = nullptr;
     std::string path_;
 };
 
