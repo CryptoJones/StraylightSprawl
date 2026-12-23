@@ -193,3 +193,21 @@ Visit L+1's activation depends on visit L's helper rows (`shortconv` consumes
 `d_moe_out_`), so same-token visits are a causal chain; overlapping them would
 require speculating the residual. Slots are for independent token groups, not
 for a single token's layer loop.
+
+## Transfer hygiene caps (`STRATA_HELPER_CAP_*`)
+
+The optional v1 ABI tail also advertises what a worker does with the slow
+external link. `STRATA_HELPER_CAP_Q8_1_X` lets the engine quantize activation
+rows to ggml `block_q8_1` on the host: the H2D upload is 36 bytes per 32
+elements instead of 4 bytes each, and the worker skips its device-side
+quantization kernel (or dequantizes into its FP32 staging buffer when the dot4
+path is off). `STRATA_HELPER_CAP_USED_PREFIX` means group metadata is uploaded
+only for the groups/entries actually used and a reduced launch copies back
+`n_tok * n_embd` floats from a dedicated prefix buffer, not a full-capacity
+table or result buffer. `STRATA_HELPER_CAP_ASYNC_FILL` means `fill_slot()` stages
+slot blobs into pinned memory and queues them on a fill stream; the verify,
+read and launch calls drain that stream before they touch the arena.
+
+`--stats` prints both the returned/full-row D2H counters and the
+uploaded/full-x H2D counters so each commit can be A/B'd separately once the
+helper GPU is free.

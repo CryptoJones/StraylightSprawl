@@ -36,6 +36,10 @@ extern "C" {
 #define STRATA_HELPER_CAP_Q8_1_X 4u
 #define STRATA_HELPER_CAP_USED_PREFIX 8u
 #define STRATA_HELPER_CAP_ASYNC_FILL 16u
+/* CAP_USED_PREFIX: the worker uploads only the used prefix of group metadata and
+ * returns reduced results from a prefix-sized staging buffer, never a full-cap
+ * copy.  CAP_ASYNC_FILL: fill_slot() stages into pinned memory and queues the
+ * H2D on a fill stream; verify_slot()/read_slot()/begin() order against it. */
 
 /* One open device of one worker: opaque to the engine. */
 typedef struct strata_helper_device strata_helper_device;

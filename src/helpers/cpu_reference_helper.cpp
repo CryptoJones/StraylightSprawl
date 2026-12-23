@@ -333,7 +333,8 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), "cpu-reference",
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
-    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X, w_begin_reduced,
+    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X | STRATA_HELPER_CAP_USED_PREFIX,
+    w_begin_reduced,
     kPipelineSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
 };
 }  // namespace

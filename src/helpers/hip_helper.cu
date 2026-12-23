@@ -84,6 +84,7 @@ struct strata_helper_device {
         float* h_x = nullptr;                // pinned: max_tokens * n_embd
         uint8_t* h_q8_x = nullptr;           // pinned: max_tokens * (n_embd / 32) * 36
         float* h_out = nullptr;              // pinned: max(max_entries, max_tokens) * n_embd
+        float* h_reduced = nullptr;          // pinned: max_tokens * n_embd, reduced D2H prefix only
         float* d_x = nullptr;
         float* d_out = nullptr;
         float* d_sum = nullptr;              // reduced output: max_tokens * n_embd
@@ -97,6 +98,7 @@ struct strata_helper_device {
         int64_t red_cap = 0;                 // capacity in (n_tok * k) entries for reduction metadata
         int32_t n_entries = 0;
         bool pending = false;
+        bool reduced = false;
         cudaEvent_t ev[4] = {};
         double stage_us = 0.0;
         int32_t timed_tok = 0;
@@ -184,6 +186,7 @@ void release(strata_helper_device* d) {
             if (s.h_x) cudaFreeHost(s.h_x);
             if (s.h_q8_x) cudaFreeHost(s.h_q8_x);
             if (s.h_out) cudaFreeHost(s.h_out);
+            if (s.h_reduced) cudaFreeHost(s.h_reduced);
             if (s.h_meta) cudaFreeHost(s.h_meta);
             for (cudaEvent_t& e : s.ev) if (e) cudaEventDestroy(e);
             if (s.stream) cudaStreamDestroy(s.stream);
@@ -236,6 +239,7 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
              check(cudaHostAlloc((void**) &s.h_x, T * H * sizeof(float), cudaHostAllocPortable), "input staging", err, cap) &&
              check(cudaHostAlloc((void**) &s.h_q8_x, T * (H / 32) * 36, cudaHostAllocPortable), "input q8_1 staging", err, cap) &&
              check(cudaHostAlloc((void**) &s.h_out, out_rows * H * sizeof(float), cudaHostAllocPortable), "result staging", err, cap) &&
+             check(cudaHostAlloc((void**) &s.h_reduced, T * H * sizeof(float), cudaHostAllocPortable), "reduced result staging", err, cap) &&
              check(cudaHostAlloc(&s.h_meta, total_meta_bytes, cudaHostAllocPortable), "metadata staging", err, cap) &&
              check(cudaMalloc((void**) &s.d_x, T * H * sizeof(float)), "input", err, cap) &&
              check(cudaMalloc((void**) &s.d_out, CAP * H * sizeof(float)), "result", err, cap) &&
@@ -328,15 +332,15 @@ int launch_grouped(strata_helper_device* d, LaunchSlot& s, const strata_helper_l
         return fail(err, cap, std::string(kBackend) + " worker: bad begin_reduced arguments");
     s.n_entries = L->n_entries;
     s.pending = false;
+    s.reduced = reduced;
     const size_t H = (size_t) d->n_embd;
     if (L->n_entries == 0) {
-        if (reduced) std::memset(s.h_out, 0, (size_t) L->n_tok * H * sizeof(float));
+        if (reduced) std::memset(s.h_reduced, 0, (size_t) L->n_tok * H * sizeof(float));
         s.pending = true;
         return 0;
     }
     const int64_t nk = reduced ? L->n_tok * (int64_t) k : 0;
     const size_t red_row_off = reduced ? align256((size_t) nk * sizeof(int32_t)) : 0;
-    const size_t meta_copy_bytes = s.meta_bytes + (reduced ? red_row_off + (size_t) nk * sizeof(float) : 0);
     if (reduced && !ensure_red_meta(d, s, nk, err, cap)) return 1;
     const size_t q8_row = strata::kernels::q8_1_row_bytes((int64_t) H);
     const bool q8_upload = d->native && L->q8_x != nullptr;
@@ -396,9 +400,25 @@ int launch_grouped(strata_helper_device* d, LaunchSlot& s, const strata_helper_l
     const cudaError_t x_copy = q8_upload
         ? cudaMemcpyAsync(s.d_q8, s.h_q8_x, (size_t) L->q8_x_bytes, cudaMemcpyHostToDevice, stream)
         : cudaMemcpyAsync(s.d_x, s.h_x, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyHostToDevice, stream);
+    // Used-prefix metadata: only the groups, entries and reduced rows this launch actually uses,
+    // instead of the full-capacity tables.  Slot pointers live in the worker's device arena and
+    // the count is one int, so nothing persistent has to ride along again.
     if (!check(x_copy, "copy input", err, cap) ||
-        !check(cudaMemcpyAsync(s.d_meta, s.h_meta, meta_copy_bytes, cudaMemcpyHostToDevice, stream), "copy group metadata", err, cap))
+        !check(cudaMemcpyAsync(s.dm.ptr, s.hm.ptr, (size_t) n_groups * sizeof(unsigned long long), cudaMemcpyHostToDevice, stream), "copy group ptr", err, cap) ||
+        !check(cudaMemcpyAsync(s.dm.start, s.hm.start, (size_t) (n_groups + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy group start", err, cap) ||
+        !check(cudaMemcpyAsync(s.dm.dst, s.hm.dst, (size_t) L->n_entries * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy entry dst", err, cap) ||
+        !check(cudaMemcpyAsync(s.dm.tok, s.hm.tok, (size_t) L->n_entries * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy entry tok", err, cap) ||
+        !check(cudaMemcpyAsync(s.dm.count, s.hm.count, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy group count", err, cap))
         return 1;
+    if (reduced) {
+        const auto* h_row = (const int32_t*) ((const uint8_t*) s.h_meta + s.meta_bytes);
+        const auto* h_w = (const float*) ((const uint8_t*) s.h_meta + s.meta_bytes + red_row_off);
+        const auto* d_row = (const int32_t*) ((const uint8_t*) s.d_meta + s.meta_bytes);
+        const auto* d_w = (const float*) ((const uint8_t*) s.d_meta + s.meta_bytes + red_row_off);
+        if (!check(cudaMemcpyAsync((void*) d_row, h_row, (size_t) nk * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy reduce rows", err, cap) ||
+            !check(cudaMemcpyAsync((void*) d_w, h_w, (size_t) nk * sizeof(float), cudaMemcpyHostToDevice, stream), "copy reduce weights", err, cap))
+            return 1;
+    }
     if (d->timing) cudaEventRecord(s.ev[1], stream);
     if (d->native) {
         if (!q8_upload) strata::kernels::quantize_q8_1_rows(s.d_x, L->n_tok, (int64_t) H, s.d_q8, stream);
@@ -418,7 +438,7 @@ int launch_grouped(strata_helper_device* d, LaunchSlot& s, const strata_helper_l
             s.d_out, d_row, d_w, (int32_t) L->n_tok, k, (int64_t) H, s.d_sum);
         if (!check(cudaGetLastError(), "reduce kernel", err, cap)) return 1;
         if (d->timing) cudaEventRecord(s.ev[2], stream);
-        if (!check(cudaMemcpyAsync(s.h_out, s.d_sum, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyDeviceToHost, stream),
+        if (!check(cudaMemcpyAsync(s.h_reduced, s.d_sum, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyDeviceToHost, stream),
                    "copy reduced results", err, cap))
             return 1;
     } else {
@@ -478,7 +498,7 @@ int finish_impl(strata_helper_device* d, LaunchSlot& s, const float** rows, char
                          kBackend, (int) s.timed_tok, (int) s.n_entries, s.stage_us, 1e3 * ms[0], 1e3 * ms[1], 1e3 * ms[2]);
         }
     }
-    *rows = s.h_out;
+    *rows = s.reduced ? s.h_reduced : s.h_out;
     return 0;
 }
 
@@ -500,7 +520,8 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), kBackend,
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
-    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X, w_begin_reduced,
+    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE | STRATA_HELPER_CAP_Q8_1_X | STRATA_HELPER_CAP_USED_PREFIX,
+    w_begin_reduced,
     strata_helper_device::kSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
 };
 }  // namespace
