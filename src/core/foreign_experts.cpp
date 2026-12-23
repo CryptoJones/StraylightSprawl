@@ -18,8 +18,6 @@
 
 namespace strata::core {
 namespace {
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * 10;
-
 std::string trimmed(const char* buf) {
     std::string s(buf);
     while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
@@ -172,7 +170,7 @@ void ForeignExperts::close() {
 bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, const std::string& label, int slots,
                           int64_t layers, int64_t experts, const std::vector<std::pair<int32_t, int32_t>>& ranked,
                           const ExpertCache& primary, ExpertSource& source, std::vector<uint8_t>& claimed,
-                          std::string& err, bool auto_size) {
+                          std::string& err, bool auto_size, ExpertGeom geom) {
     close();
     if (!lib) { err = "helper experts: no worker library"; return false; }
     lib_ = std::move(lib);
@@ -184,13 +182,18 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
         close(); return false;
     }
     device_ = device;
+    if (!geom.valid()) {
+        err = label_ + " experts: invalid expert geometry";
+        close();
+        return false;
+    }
     const auto& lay = strata::kernels::cpu::expert_layout();
     native_ = lay.native;
-    n_embd_ = strata::kernels::cpu::H;
-    n_ff_ = strata::kernels::cpu::FF;
-    max_tokens_ = strata::kernels::cpu::MAXT;
-    k_ = 10;
-    cap_ = CAP;
+    n_embd_ = geom.n_embd;
+    n_ff_ = geom.n_ff;
+    max_tokens_ = geom.max_tokens;
+    k_ = geom.k;
+    cap_ = geom.cap();
     double free_gib = 0;
     if (!preflight(*lib_, device, free_gib, err)) { close(); return false; }
     const uint64_t free_bytes = (uint64_t) (free_gib * 1073741824.0);
@@ -229,10 +232,10 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
     strata_helper_open_params params{};
     params.n_slots = (int64_t) sizes.size();
     params.slot_bytes = sizes.data();
-    params.max_entries = CAP;
-    params.max_tokens = strata::kernels::cpu::MAXT;
-    params.n_embd = strata::kernels::cpu::H;
-    params.n_ff = strata::kernels::cpu::FF;
+    params.max_entries = cap_;
+    params.max_tokens = max_tokens_;
+    params.n_embd = n_embd_;
+    params.n_ff = n_ff_;
     params.native = native_ ? 1 : 0;
     if (call_failed(api.open(device, &params, &dev_, errbuf_, sizeof errbuf_), "open", err)) { close(); return false; }
 
@@ -250,11 +253,11 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
         close(); return false;
     }
     for (const auto& pair : selected) claimed[(size_t) pair.first * (size_t) experts + (size_t) pair.second] = 1;
-    owned_.assign((size_t) CAP, 0);
-    primary_owned_.assign((size_t) CAP, 0);
-    group_of_.assign((size_t) CAP, -1);
-    group_id_.reserve((size_t) CAP); slot_.reserve((size_t) CAP); start_.reserve((size_t) CAP + 1);
-    tok_.reserve((size_t) CAP); original_row_.reserve((size_t) CAP);
+    owned_.assign((size_t) cap_, 0);
+    primary_owned_.assign((size_t) cap_, 0);
+    group_of_.assign((size_t) cap_, -1);
+    group_id_.reserve((size_t) cap_); slot_.reserve((size_t) cap_); start_.reserve((size_t) cap_ + 1);
+    tok_.reserve((size_t) cap_); original_row_.reserve((size_t) cap_);
     computed_ = launched_layers_ = 0;
     returned_bytes_ = full_row_bytes_ = 0;
     return true;

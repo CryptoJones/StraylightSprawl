@@ -166,7 +166,13 @@ int main() {
         const std::string ink_other = strata::check_architecture(o, strata::Inkling2Guard{});
         const std::string missing = strata::check_architecture(p, strata::Inkling2Guard{});
         check(qwen_ok.empty(), "default guard accepts a qwen4exp file");
-        check(qwen_bad.find("expected 2560") != std::string::npos, "default guard still rejects a wrong qwen width");
+        check(qwen_bad.empty(), "default guard accepts a qwen4exp width other than 2560");
+        strata::Qwen4ExpGuard pinned;
+        pinned.block_count = 48;
+        pinned.hidden = 2560;
+        const std::string pinned_bad = strata::check_architecture(n, pinned);
+        check(pinned_bad.find("expected 2560") != std::string::npos,
+              "an explicit 2560 guard still rejects a wrong width");
         check(ink_on_qwen.find("inkling2_loop") != std::string::npos, "inkling guard rejects qwen4exp");
         check(qwen_on_ink.find("qwen4exp") != std::string::npos && qwen_on_ink.find("inkling2_loop") != std::string::npos,
               "default guard still rejects inkling2_loop");

@@ -597,9 +597,11 @@ enum class ArchKind {
 };
 
 struct Qwen4ExpGuard {
-    uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
-             head_count_kv = 2;   // 0 = presence-only: pruned variants (GSQ-RCO Coder) legitimately ship
-                                  // fewer experts than the canonical 512; the graph reads the true value
+    // block_count and hidden are 0: the key must be present and positive, not pinned to 48 / 2560.
+    // A 40-layer qwen4exp file used to die here, before the helper ever saw a geometry. Head counts
+    // stay exact. experts / experts_used stay presence-only so a pruned pack can ship fewer than 512.
+    uint32_t block_count = 0, hidden = 0, experts = 0, experts_used = 0, head_count = 24,
+             head_count_kv = 2;
 };
 
 struct Inkling2LoopGuard {
@@ -733,6 +735,17 @@ inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& wa
     for (const auto& r : reqs) {
         if (const std::string err = detail::check_scalar_u64(g, r.key, r.want, true); !err.empty()) return err;
     }
+    // want == 0 is presence-only above, which also accepts a zero. Layer count and hidden size have to
+    // be a real shape or the helper geom is nonsense.
+    auto require_positive = [&](const char* key, uint64_t want) -> std::string {
+        if (want != 0) return {};
+        const MetaValue* v = g.get(key);
+        if (!v || !v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->u == 0)
+            return std::string(key) + " must be a positive integer";
+        return {};
+    };
+    if (const std::string err = require_positive("qwen4exp.block_count", want.block_count); !err.empty()) return err;
+    if (const std::string err = require_positive("qwen4exp.embedding_length", want.hidden); !err.empty()) return err;
     return {}; // empty == ok
 }
 

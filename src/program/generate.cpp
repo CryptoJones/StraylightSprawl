@@ -3441,9 +3441,29 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
+    strata::core::ModelGeometry shape;
+    int64_t shape_k = shape.expert_used_count;
+    if (!o.native_preset.empty()) {
+        try {
+            strata::GgufFile model_gguf(o.native_shards.front());
+            auto take_pos = [&](const char* key, int64_t& dst) {
+                const strata::MetaValue* v = model_gguf.get(key);
+                if (v && v->is_num() && v->type != strata::MetaType::F32 && v->type != strata::MetaType::F64 && v->u > 0)
+                    dst = (int64_t) v->u;
+            };
+            take_pos("qwen4exp.block_count", shape.n_layers);
+            take_pos("qwen4exp.embedding_length", shape.n_embd);
+            take_pos("qwen4exp.expert_count", shape.n_expert);
+            take_pos("qwen4exp.expert_used_count", shape_k);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata generate: reading the model's expert shape from %s: %s\n",
+                         o.native_shards.front().c_str(), e.what());
+            return 1;
+        }
+    }
     {
-        const strata::core::ModelGeometry g0;
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        if (!strata::kernels::cpu::expert_layout_load(o.pack, shape.n_layers, shape.n_expert, err, shape.n_embd,
+                                                     shape.n_ff)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -3552,8 +3572,9 @@ int main(int argc, char** argv) {
                             ? "AVX1 128-bit (iq_avx1, the older-CPU build)"
                             : "ggml-cpu vec_dot (no AVX2: the older-CPU build)")
                      : std::getenv("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (STRATA_NO_IQ256 set)");
-    strata::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
-    int64_t K = 10;
+    strata::core::ModelGeometry g = shape;   // canonical defaults, plus the model file's MoE shape when it has one
+    int64_t K = shape_k;
+    g.expert_used_count = K;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -3566,12 +3587,10 @@ int main(int argc, char** argv) {
         std::string gguf_rope_type;
         double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
         if (!o.native_preset.empty()) {
-            // a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10; the model file
-            // is the authority on its own MoE shape - everything else in the geometry is unchanged
+            // Expert count, used-count, layer count, and hidden size were read before the layout load.
+            // Rope keys stay here: an explicit flag still wins over the file.
             try {
                 strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
-                if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
-                if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
                 if (const strata::MetaValue* v = model_gguf.get("qwen4exp.rope.freq_base")) gguf_rope_base = v->num();
                 if (const strata::MetaValue* v = model_gguf.get("qwen4exp.rope.scaling.type")) gguf_rope_type = v->s;
                 if (const strata::MetaValue* v = model_gguf.get("qwen4exp.rope.scaling.factor")) gguf_rope_factor = v->num();
@@ -6343,6 +6362,12 @@ int main(int argc, char** argv) {
     std::vector<int> buckets;
     for (int b = 0; b < 4; ++b) if (bucket_cap[(size_t) b] > 0 && !(b == 3 && o.helper_shadow)) buckets.push_back(b);
     const bool multi_remote = buckets.size() > 1;
+    strata::core::ExpertGeom geom;
+    geom.n_embd = g.n_embd;
+    geom.n_ff = g.n_ff;
+    geom.k = K;
+    geom.max_tokens = strata::kernels::cpu::MAXT;
+    if (remote_opt) remote_opt->bind(geom);
     if (!buckets.empty() || foreign_helper) {
         if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {
             std::fprintf(stderr, "strata generate: remote experts need --expert-profile, "
@@ -6422,7 +6447,7 @@ int main(int argc, char** argv) {
             if (remote_opt) remote_opt->attach(remote_experts[(size_t) r]);
             if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
                      g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
-                     o.expert_cache_remote_auto[(size_t) r])) {
+                     o.expert_cache_remote_auto[(size_t) r], geom)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
@@ -6438,7 +6463,7 @@ int main(int argc, char** argv) {
                 foreign->set_remote_expert_opt(remote_opt.get());
             }
             if (!foreign->open(helper_lib, o.helper_device, helper_label, o.expert_cache_helper, g.n_layers, g.n_expert,
-                               by_device[3], xcache, *srcp, claimed, err, o.expert_cache_helper_auto)) {
+                               by_device[3], xcache, *srcp, claimed, err, o.expert_cache_helper_auto, geom)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
@@ -6458,7 +6483,7 @@ int main(int argc, char** argv) {
         }
         const auto tp0 = Clock::now();
         if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
-                       err)) {
+                       err, geom)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -6539,7 +6564,7 @@ int main(int argc, char** argv) {
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
-        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
+        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, g.n_ff);
         if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
