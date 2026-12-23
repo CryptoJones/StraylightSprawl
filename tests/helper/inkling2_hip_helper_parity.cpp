@@ -13,6 +13,9 @@
 #include "strata/helper/strata_helper_abi.h"
 #include "strata/inkling2_expert.hpp"
 #include "strata/inkling2_nvfp4.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +40,7 @@ constexpr int64_t kK = 8;
 // 6e-5 keeps that parity and still fails a real regression. Q8_0 is the looser 1e-3 bar.
 constexpr float kNvfp4RelTol = 6e-5f;
 constexpr float kQ8RelTol = 1e-3f;
+constexpr float kQ81L2Tol = 0.014f;  // hip_helper.cu Q8_1 vs FP32 precedent
 constexpr float kAbsTol = 1e-5f;
 constexpr uint32_t kTypeNVFP4 = 40;
 constexpr uint32_t kTypeQ8_0 = 8;
@@ -129,6 +133,45 @@ bool compare_arrays(const float* got, const float* want, size_t n, float rel_tol
     return n_fail == 0;
 }
 
+bool check_q8_1_l2(const float* got, const float* want, int64_t n_rows, int64_t cols,
+                   float l2_tol, const char* banner) {
+    double sum_sq_err = 0.0, sum_sq_ref = 0.0, max_row_l2 = 0.0;
+    float max_abs = 0.0f, max_rel = 0.0f;
+    int64_t nonfinite = 0;
+    for (int64_t r = 0; r < n_rows; ++r) {
+        double row_err = 0.0, row_ref = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            const size_t i = static_cast<size_t>(r * cols + c);
+            if (!std::isfinite(got[i])) ++nonfinite;
+            const double d = static_cast<double>(got[i]) - static_cast<double>(want[i]);
+            row_err += d * d;
+            row_ref += static_cast<double>(want[i]) * static_cast<double>(want[i]);
+            const float ad = std::abs(got[i] - want[i]);
+            max_abs = std::max(max_abs, ad);
+            max_rel = std::max(max_rel, ad / std::max(kAbsTol, std::abs(want[i])));
+        }
+        sum_sq_err += row_err;
+        sum_sq_ref += row_ref;
+        if (row_ref > 0.0) max_row_l2 = std::max(max_row_l2, std::sqrt(row_err / row_ref));
+    }
+    const double global_l2 = (sum_sq_ref > 0.0) ? std::sqrt(sum_sq_err / sum_sq_ref) : 0.0;
+    const bool pass = nonfinite == 0 && sum_sq_ref > 0.0 && max_row_l2 <= l2_tol && global_l2 <= l2_tol;
+    std::printf("%s l2_rel=%.6g max_row_l2=%.6g tolerance=%.3g (max_abs=%.6g elem_max_rel=%.6g) %s\n",
+                banner, global_l2, max_row_l2, l2_tol, max_abs, max_rel, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+bool check_expert_parity(const float* got, const float* want, int64_t n_rows, int64_t cols,
+                         bool use_q8_1_l2, float fp32_rel_tol, const char* label) {
+    if (use_q8_1_l2) return check_q8_1_l2(got, want, n_rows, cols, kQ81L2Tol, label);
+    float max_rel_err = 0.0f;
+    int n_fail = 0;
+    const bool pass = compare_arrays(got, want, static_cast<size_t>(n_rows * cols), fp32_rel_tol, max_rel_err, n_fail);
+    std::printf("%s max_rel_err=%.6g failures=%d tolerance=%.1e %s\n",
+                label, max_rel_err, n_fail, fp32_rel_tol, pass ? "PASSED" : "FAILED");
+    return pass;
+}
+
 std::string default_gguf_path() {
     if (const char* env = std::getenv("INKLING2_GGUF")) {
         if (env[0] != '\0') return env;
@@ -159,7 +202,8 @@ bool check_q8_dequant() {
 }
 
 // Real Q8_0 experts from blocks 20-23. No companion scale: the blob is gate_up then down.
-bool run_q8_parity(const strata_helper_api& api, const strata::GgufFile& gguf, char* err, size_t err_cap) {
+bool run_q8_parity(const strata_helper_api& api, const strata::GgufFile& gguf,
+                   bool use_q8_1_l2, char* err, size_t err_cap) {
     const int64_t blocks[] = {20, 21, 22, 23};
     const int64_t experts[] = {0, 17};
     const size_t gu_bytes = static_cast<size_t>(2 * kNFFExp) * q8_0_row_bytes(kNEmbd);
@@ -301,13 +345,10 @@ bool run_q8_parity(const strata_helper_api& api, const strata::GgufFile& gguf, c
                                             kInkling2ActBeta, kInkling2ActLinearBeta,
                                             cpu_out.data() + static_cast<size_t>(s * kNEmbd));
     }
-    float max_rel_err = 0.0f;
-    int n_fail = 0;
-    const bool pass = compare_arrays(rows, cpu_out.data(), cpu_out.size(), kQ8RelTol, max_rel_err, n_fail);
-    std::printf("q8 max_rel_err=%.6g failures=%d tolerance=%.1e\n", max_rel_err, n_fail, kQ8RelTol);
+    const bool pass = check_expert_parity(rows, cpu_out.data(), n_slots, kNEmbd, use_q8_1_l2, kQ8RelTol,
+                                          "q8 single");
     std::printf("first q8 hip: %.6g %.6g %.6g\n", rows[0], rows[1], rows[2]);
     std::printf("first q8 cpu: %.6g %.6g %.6g\n", cpu_out[0], cpu_out[1], cpu_out[2]);
-    std::printf("%s Q8_0 single-token groups\n", pass ? "PASSED" : "FAILED");
 
     int32_t batch_slots[2] = {0, 1};
     int32_t batch_starts[3] = {0, 2, 3};
@@ -323,8 +364,6 @@ bool run_q8_parity(const strata_helper_api& api, const strata::GgufFile& gguf, c
     batch.gu_type = static_cast<int32_t>(kTypeQ8_0);
     batch.d_type = static_cast<int32_t>(kTypeQ8_0);
     bool pass_batch = false;
-    float batch_rel = 0.0f;
-    int batch_fail = 0;
     if (api.begin(dev, &batch, err, err_cap) != 0) {
         std::fprintf(stderr, "Q8_0 batch begin failed: %s\n", err);
     } else if (api.finish(dev, &rows, err, err_cap) != 0) {
@@ -338,9 +377,7 @@ bool run_q8_parity(const strata_helper_api& api, const strata::GgufFile& gguf, c
                                                 kNEmbd, kNFFExp, kInkling2ActBeta, kInkling2ActLinearBeta,
                                                 batch_cpu.data() + static_cast<size_t>(i * kNEmbd));
         }
-        pass_batch = compare_arrays(rows, batch_cpu.data(), batch_cpu.size(), kQ8RelTol, batch_rel, batch_fail);
-        std::printf("q8 batch max_rel_err=%.6g failures=%d\n", batch_rel, batch_fail);
-        std::printf("%s Q8_0 grouped batch\n", pass_batch ? "PASSED" : "FAILED");
+        pass_batch = check_expert_parity(rows, batch_cpu.data(), 3, kNEmbd, use_q8_1_l2, kQ8RelTol, "q8 batch");
     }
 
     api.close(dev);
@@ -941,26 +978,24 @@ int main() {
                                        cpu_out.data() + static_cast<size_t>(s * kNEmbd));
     }
 
-    float max_rel_err = 0.0f;
-    int n_fail = 0;
-    const bool pass = compare_arrays(rows, cpu_out.data(), cpu_out.size(), kNvfp4RelTol, max_rel_err, n_fail);
+    cudaDeviceProp hip_prop{};
+    const bool use_q8_1_l2 = (cudaGetDeviceProperties(&hip_prop, 0) == cudaSuccess) &&
+                             strata::kernels::gfx_arch_uses_sdwa_or_dot4(hip_prop.gcnArchName);
 
     std::printf("\n");
-    std::printf("device: %s\n", device_name);
+    std::printf("device: %s (%s, q8_1_dp4a=%s)\n", device_name,
+                hip_prop.gcnArchName[0] ? hip_prop.gcnArchName : "unknown",
+                use_q8_1_l2 ? "on" : "off");
     std::printf("geometry: n_embd=%ld n_ff=%ld k=%ld situ_beta=%.1f situ_linear_beta=%.1f\n",
                 static_cast<long>(kNEmbd), static_cast<long>(kNFFExp), static_cast<long>(kK),
                 kInkling2ActBeta, kInkling2ActLinearBeta);
     std::printf("samples: %ld experts across blocks", static_cast<long>(n_slots));
     for (int64_t b : kBlocks) std::printf(" %ld", static_cast<long>(b));
     std::printf("\n");
-    std::printf("max_rel_err=%.6g failures=%d tolerance=%.1e\n", max_rel_err, n_fail, kNvfp4RelTol);
+    const bool pass = check_expert_parity(rows, cpu_out.data(), n_slots, kNEmbd, use_q8_1_l2, kNvfp4RelTol,
+                                          "nvfp4 single");
     std::printf("first hip: %.6g %.6g %.6g\n", rows[0], rows[1], rows[2]);
     std::printf("first cpu: %.6g %.6g %.6g\n", cpu_out[0], cpu_out[1], cpu_out[2]);
-    if (pass) {
-        std::printf("PASSED single-token groups\n");
-    } else {
-        std::printf("FAILED single-token groups\n");
-    }
 
     // One group owns two tokens of slot 0. The next group owns one token of slot 1.
     int32_t batch_slots[2] = {0, 1};
@@ -978,8 +1013,6 @@ int main() {
     batch.d_type = static_cast<int32_t>(kTypeNVFP4);
     std::printf("\nRunning grouped batch (slot0 x2 tokens, slot1 x1)...\n");
     bool pass_batch = false;
-    float batch_rel = 0.0f;
-    int batch_fail = 0;
     if (api->begin(dev, &batch, err_buf, sizeof(err_buf)) != 0) {
         std::fprintf(stderr, "Batch begin failed: %s\n", err_buf);
     } else if (api->finish(dev, &rows, err_buf, sizeof(err_buf)) != 0) {
@@ -993,9 +1026,7 @@ int main() {
                                            kInkling2ActBeta, kInkling2ActLinearBeta,
                                            batch_cpu.data() + static_cast<size_t>(i * kNEmbd));
         }
-        pass_batch = compare_arrays(rows, batch_cpu.data(), batch_cpu.size(), kNvfp4RelTol, batch_rel, batch_fail);
-        std::printf("batch max_rel_err=%.6g failures=%d\n", batch_rel, batch_fail);
-        std::printf("%s grouped batch\n", pass_batch ? "PASSED" : "FAILED");
+        pass_batch = check_expert_parity(rows, batch_cpu.data(), 3, kNEmbd, use_q8_1_l2, kNvfp4RelTol, "nvfp4 batch");
     }
 
     // begin_reduced: the same grouped batch, but the helper weights and sums the rows on-device and
@@ -1041,17 +1072,14 @@ int main() {
                     float* dst = red_cpu.data() + static_cast<size_t>(entry_t[i]) * static_cast<size_t>(kNEmbd);
                     for (int64_t c = 0; c < kNEmbd; ++c) dst[c] += entry_w[i] * one[c];
                 }
-                float red_rel = 0.f;
-                int red_fail = 0;
-                pass_reduced = compare_arrays(rows_red, red_cpu.data(), red_cpu.size(), kNvfp4RelTol, red_rel, red_fail);
-                std::printf("reduced max_rel_err=%.6g failures=%d\n", red_rel, red_fail);
-                std::printf("%s reduced batch\n", pass_reduced ? "PASSED" : "FAILED");
+                pass_reduced = check_expert_parity(rows_red, red_cpu.data(), 2, kNEmbd, use_q8_1_l2,
+                                                   kNvfp4RelTol, "nvfp4 reduced");
             }
         }
     }
     api->close(dev);
 
-    const bool pass_q8 = run_q8_parity(*api, *gguf, err_buf, sizeof(err_buf));
+    const bool pass_q8 = run_q8_parity(*api, *gguf, use_q8_1_l2, err_buf, sizeof(err_buf));
     const bool pass_low = run_lowbit_matrix(*api, err_buf, sizeof(err_buf));
     dlclose(handle);
     return (pass && pass_batch && pass_reduced && pass_q8 && pass_low) ? 0 : 1;

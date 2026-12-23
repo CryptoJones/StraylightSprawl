@@ -35,4 +35,25 @@ inline bool gfx_arch_is_gfx1151(const char* gcn) { return gfx_arch_is(gcn, "gfx1
 /// RDNA4 (Radeon AI PRO R9700 = gfx1201, RX 9070 / 9070 XT = gfx1201, RX 9060 = gfx1200).
 inline bool gfx_arch_is_gfx12(const char* gcn) { return gfx_arch_is(gcn, "gfx1200") || gfx_arch_is(gcn, "gfx1201"); }
 
+/// Matches hip_compat/intrinsics.hpp dp4a(): true when `gcn` uses hardware dot4 or RDNA1 SDWA dot.
+/// RDNA1 (gfx1010/gfx1011) requires STRATA_RDNA1_SDWA_DOT; otherwise keeps the unquantized FP32 fallback.
+inline bool gfx_arch_uses_sdwa_or_dot4(const char* gcn) {
+    if (gfx_arch_is(gcn, "gfx1010") || gfx_arch_is(gcn, "gfx1011")) {
+#if defined(STRATA_RDNA1_SDWA_DOT)
+        return true;
+#else
+        return false;
+#endif
+    }
+    if (gfx_arch_is(gcn, "gfx1012")) {
+#if defined(STRATA_GFX1012_PORTABLE_DOT)
+        return false;
+#else
+        return true;
+#endif
+    }
+    return gfx_arch_is(gcn, "gfx1030") || gfx_arch_is(gcn, "gfx1031") || gfx_arch_is(gcn, "gfx1032") ||
+           gfx_arch_is_gfx11_wmma(gcn) || gfx_arch_is_gfx12(gcn);
+}
+
 }  // namespace strata::kernels

@@ -2,6 +2,12 @@
 
 Mirrors the open items in the [Issues tab](https://github.com/CryptoJones/StraylightSprawl/issues). Keep the two in sync.
 
+## [#20] perf(inkling2): quantize activations to Q8_1 and use dp4a/SDWA in HIP helper
+
+**Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/20 · **Status:** resolved (fixed by PR #21) · **Found:** 2026-12-23 on ronin28 (Inkling-2-Mini-UD-Q4_K_XL, Radeon Pro W5700 8 GB gfx1010).
+
+Switches pure NVFP4 and pure Q8_0 expert dot kernels in `src/helpers/inkling2_hip_helper.cu` from scalar FP32 dequant to `Q8_1` activation quantization (`quantize_q8_1_rows`) + `__dp4a`/`__byte_perm` when `gfx_arch_uses_sdwa_or_dot4` is enabled (including `gfx1010`/`gfx1011` under `STRATA_RDNA1_SDWA_DOT=ON` and dot4/SDWA targets by default), while keeping FP32 fallback when `OFF` on RDNA1 and double-precision `dot_typed_block` for mixed low-bit experts. Verified W5700 parity (`ON` L2 `<= 0.00924 <= 0.014`, `OFF` `<= 5.01e-5 <= 6e-5`, `13/13` low-bit `<= 1e-3`), 128/128 temp-0 E2E token parity vs `main`, and decode `kernel_us_median` `1729.7 -> 352.1–355.0 us` (`N=1600` `4.460 -> 5.120 tok/s`).
+
 ## [#14] hip(rdna1): gate SDWA dp4a for gfx1010/gfx1011 behind STRATA_RDNA1_SDWA_DOT
 
 **Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/14 · **Status:** resolved (fixed by PR #15) · **Found:** 2026-12-23 on ronin28 (Radeon Pro W5700 8 GB gfx1010).

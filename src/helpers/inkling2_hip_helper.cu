@@ -17,6 +17,8 @@
 #include "strata/inkling2_nvfp4.hpp"
 #include "strata/inkling2_quant_tables.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>  // Renamed to HIP by hip_compat headers when building for AMD
 
@@ -126,8 +128,11 @@ struct strata_helper_device {
     float* d_router_weights = nullptr;   // n_embd * n_expert
 
     // Reused across launches. d_ff holds every entry's SITU hidden row.
+    // d_q8_x and d_q8_ff hold Q8_1 quantized activations (36 bytes per 32 elements).
     // d_slot_scales is n_slots*2 floats uploaded once in fill_slot (never copied back).
     float* d_ff = nullptr;               // max_entries * n_ff_exp
+    uint8_t* d_q8_x = nullptr;           // max_tokens * (n_embd / 32) * 36
+    uint8_t* d_q8_ff = nullptr;          // max_entries * (n_ff_exp / 32) * 36
     float* d_slot_scales = nullptr;      // n_slots * 2
     ExpertEntry* d_entries = nullptr;
     ExpertEntry* h_entries = nullptr;
@@ -137,7 +142,8 @@ struct strata_helper_device {
     bool pending = false;
     std::vector<uint8_t> staging;        // verify read-back
 
-    // Timing
+    // Timing and dispatch mode
+    bool q8_dp4a = false;
     bool timing = false;
     cudaEvent_t ev[4] = {};
     double stage_us = 0.0;
@@ -222,93 +228,95 @@ __device__ float dot_one_block(const NVFP4Block* blk, const float* x) {
     return partial;
 }
 
-__device__ float wave_sum(float v) {
+__device__ __forceinline__ float wave_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
         v += __shfl_xor(v, off, 32);
     return v;
 }
 
-__device__ float dot_row(const NVFP4Block* row, const float* x, int n_blocks, int lane) {
+struct Q81Block {
+    uint32_t ds;     // packed fp16 (low 16 bits = scale d, high 16 bits = sum) matching ggml block_q8_1
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Block) == 36, "Q81Block must be 36 bytes");
+
+size_t expert_q8_smem_bytes(int64_t n_act) {
+    return static_cast<size_t>(n_act / 32) * sizeof(Q81Block);
+}
+
+// Unpack 8 E2M1 nibbles in q4 into two int32 words (.x = low nibbles, .y = high nibbles)
+// holding exact signed int8 doubled-E2M1 values in [-12, 12].
+__device__ __forceinline__ int2 unpack_e2m1_x8(uint32_t q4) {
+    constexpr uint32_t t0 = 0x03020100u;
+    constexpr uint32_t t1 = 0x0C080604u;
+    constexpr uint32_t t2 = 0xFDFEFF00u;
+    constexpr uint32_t t3 = 0xF4F8FAFCu;
+    const uint32_t sel_lh = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    const uint32_t low0 = __byte_perm(t0, t1, q4);
+    const uint32_t high0 = __byte_perm(t2, t3, q4);
+    const uint32_t tmp0 = __byte_perm(low0, high0, sel_lh);
+    const uint32_t low1 = __byte_perm(t0, t1, q4 >> 16);
+    const uint32_t high1 = __byte_perm(t2, t3, q4 >> 16);
+    const uint32_t tmp1 = __byte_perm(low1, high1, sel_lh >> 16);
+    return make_int2(
+        static_cast<int>(__byte_perm(tmp0, tmp1, 0x6420u)),
+        static_cast<int>(__byte_perm(tmp0, tmp1, 0x7531u)));
+}
+
+__device__ __forceinline__ int read_i32_b2(const uint8_t* p) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<int>(static_cast<uint32_t>(p16[0]) | (static_cast<uint32_t>(p16[1]) << 16));
+}
+
+// One NVFP4 block (64 weights, 4x16 sub-blocks) against two Q8_1 blocks (64 activations) via __dp4a.
+__device__ __forceinline__ float dot_nvfp4_q8_1_block(const NVFP4Block* blk, const Q81Block* xq2) {
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(blk);
+    const uint32_t sd = w[0];
+    float sum = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const Q81Block* xb = xq2 + (s >> 1);
+        const int* xqs = reinterpret_cast<const int*>(xb->qs + ((s & 1) << 4));
+        const int2 v0 = unpack_e2m1_x8(w[1 + 2 * s]);
+        const int2 v1 = unpack_e2m1_x8(w[2 + 2 * s]);
+        int sumi = __dp4a(v0.x, xqs[0], 0);
+        sumi = __dp4a(v0.y, xqs[2], sumi);
+        sumi = __dp4a(v1.x, xqs[1], sumi);
+        sumi = __dp4a(v1.y, xqs[3], sumi);
+        const float d8 = strata::kernels::f32_from_f16(static_cast<uint16_t>(xb->ds & 0xFFFFu));
+        sum += (ue4m3_to_float(static_cast<uint8_t>((sd >> (8 * s)) & 0xFFu)) * d8) * static_cast<float>(sumi);
+    }
+    return sum;
+}
+
+__device__ __forceinline__ float dot_nvfp4_q8_1_row(const NVFP4Block* row, const Q81Block* xq, int n_blocks, int lane) {
     float sum = 0.f;
     for (int b = lane; b < n_blocks; b += 32)
-        sum += dot_one_block(row + b, x + b * kNVFP4BlockSize);
+        sum += dot_nvfp4_q8_1_block(row + b, xq + b * 2);
     return wave_sum(sum);
 }
 
-__device__ float situ_one(float g, float u, float beta, float linear_beta) {
-    const float sigmoid_g = 1.0f / (1.0f + expf(-g));
-    return (beta * tanhf(g / beta) * sigmoid_g) * (linear_beta * tanhf(u / linear_beta));
+__device__ __forceinline__ float dot_q8_0_q8_1_block(const uint8_t* blk, const Q81Block* xb) {
+    const uint16_t h = static_cast<uint16_t>(blk[0] | (static_cast<uint16_t>(blk[1]) << 8));
+    const float wd = strata::kernels::f32_from_f16(h);
+    const int* xqs = reinterpret_cast<const int*>(xb->qs);
+    int sumi = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        sumi = __dp4a(read_i32_b2(blk + 2 + i * 4), xqs[i], sumi);
+    const float d8 = strata::kernels::f32_from_f16(static_cast<uint16_t>(xb->ds & 0xFFFFu));
+    return (wd * d8) * static_cast<float>(sumi);
 }
 
-// Grid (tiles, n_entries). Each block loads one token into LDS, then each wave
-// writes kRowsPerWave SITU outputs. Gate row i and up row n_ff+i share that token.
-__global__ void gate_situ_kernel(
-    const ExpertEntry* __restrict__ entries,
-    const float* __restrict__ xbase,
-    float* __restrict__ ff,
-    int n_ff,
-    int n_embd,
-    int n_blocks,
-    float beta,
-    float linear_beta)
-{
-    extern __shared__ float smem[];
-    const ExpertEntry e = entries[blockIdx.y];
-    const float* x = xbase + static_cast<int64_t>(e.tok) * n_embd;
-    float* sx = smem;
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x)
-        sx[i] = x[i];
-    __syncthreads();
-
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const float gu_scale = e.scales[0];
-    const NVFP4Block* gu = reinterpret_cast<const NVFP4Block*>(e.gate_up);
-    #pragma unroll 1
-    for (int r = 0; r < kRowsPerWave; ++r) {
-        const int row = static_cast<int>(blockIdx.x) * kRowsPerBlock + wave * kRowsPerWave + r;
-        if (row >= n_ff) continue;
-        const float g = dot_row(gu + static_cast<int64_t>(row) * n_blocks, sx, n_blocks, lane) * gu_scale;
-        const float u = dot_row(gu + static_cast<int64_t>(n_ff + row) * n_blocks, sx, n_blocks, lane) * gu_scale;
-        if (lane == 0)
-            ff[static_cast<int64_t>(blockIdx.y) * n_ff + row] = situ_one(g, u, beta, linear_beta);
-    }
+__device__ __forceinline__ float dot_q8_0_q8_1_row(const uint8_t* row, const Q81Block* xq, int n_blocks, int lane) {
+    float sum = 0.f;
+    for (int b = lane; b < n_blocks; b += 32)
+        sum += dot_q8_0_q8_1_block(row + static_cast<int64_t>(b) * kQ8_0BlockBytes, xq + b);
+    return wave_sum(sum);
 }
 
-// Grid (tiles, n_entries). Hidden row is in LDS; each wave writes kRowsPerWave outputs.
-__global__ void down_kernel(
-    const ExpertEntry* __restrict__ entries,
-    const float* __restrict__ ff,
-    float* __restrict__ out,
-    int n_embd,
-    int n_ff,
-    int n_blocks)
-{
-    extern __shared__ float smem[];
-    const int entry = static_cast<int>(blockIdx.y);
-    const ExpertEntry e = entries[entry];
-    const float* src = ff + static_cast<int64_t>(entry) * n_ff;
-    float* sh = smem;
-    for (int i = threadIdx.x; i < n_ff; i += blockDim.x)
-        sh[i] = src[i];
-    __syncthreads();
-
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const float down_scale = e.scales[1];
-    const NVFP4Block* dn = reinterpret_cast<const NVFP4Block*>(e.down);
-    #pragma unroll 1
-    for (int r = 0; r < kRowsPerWave; ++r) {
-        const int row = static_cast<int>(blockIdx.x) * kRowsPerBlock + wave * kRowsPerWave + r;
-        if (row >= n_embd) continue;
-        const float y = dot_row(dn + static_cast<int64_t>(row) * n_blocks, sh, n_blocks, lane) * down_scale;
-        if (lane == 0)
-            out[static_cast<int64_t>(entry) * n_embd + row] = y;
-    }
-}
-
-// Q8_0 block: little-endian fp16 scale, then 32 int8. One partial per block, then a wave sum.
+// Q8_0 block: little-endian fp16 scale, then 32 int8 (FP32 fallback + dot_typed_block).
 __device__ float dot_q8_block(const uint8_t* blk, const float* x) {
     const uint16_t h = static_cast<uint16_t>(blk[0] | (static_cast<uint16_t>(blk[1]) << 8));
     const float d = strata::kernels::f32_from_f16(h);
@@ -320,16 +328,79 @@ __device__ float dot_q8_block(const uint8_t* blk, const float* x) {
     return partial;
 }
 
-__device__ float dot_q8_row(const uint8_t* row, const float* x, int n_blocks, int lane) {
+__device__ __forceinline__ float dot_nvfp4_f32_row(const NVFP4Block* row, const float* x, int n_blocks, int lane) {
+    float sum = 0.f;
+    for (int b = lane; b < n_blocks; b += 32)
+        sum += dot_one_block(row + b, x + b * kNVFP4BlockSize);
+    return wave_sum(sum);
+}
+
+__device__ __forceinline__ float dot_q8_0_f32_row(const uint8_t* row, const float* x, int n_blocks, int lane) {
     float sum = 0.f;
     for (int b = lane; b < n_blocks; b += 32)
         sum += dot_q8_block(row + static_cast<int64_t>(b) * kQ8_0BlockBytes, x + b * kQ8_0BlockElems);
     return wave_sum(sum);
 }
 
-__global__ void gate_situ_q8_kernel(
+__device__ __forceinline__ float situ_one(float g, float u, float beta, float linear_beta) {
+    const float sigmoid_g = 1.0f / (1.0f + expf(-g));
+    return (beta * tanhf(g / beta) * sigmoid_g) * (linear_beta * tanhf(u / linear_beta));
+}
+
+struct Nvfp4F32Policy {
+    using Act = float;
+    static size_t smem_bytes(int n_act) { return expert_smem_bytes(n_act); }
+    static __device__ __forceinline__ int smem_u32_count(int n_act) { return n_act; }
+    static __device__ __forceinline__ int act_row_stride(int n_act) { return n_act; }
+    static __device__ __forceinline__ float dot_row(const uint8_t* base, int row, int n_blocks,
+                                                      const float* sx, int lane) {
+        return dot_nvfp4_f32_row(reinterpret_cast<const NVFP4Block*>(base) + static_cast<int64_t>(row) * n_blocks,
+                                 sx, n_blocks, lane);
+    }
+};
+
+struct Nvfp4Q81Policy {
+    using Act = Q81Block;
+    static size_t smem_bytes(int n_act) { return expert_q8_smem_bytes(n_act); }
+    static __device__ __forceinline__ int smem_u32_count(int n_act) { return (n_act / 32) * 9; }
+    static __device__ __forceinline__ int act_row_stride(int n_act) { return n_act / 32; }
+    static __device__ __forceinline__ float dot_row(const uint8_t* base, int row, int n_blocks,
+                                                      const Q81Block* sx, int lane) {
+        return dot_nvfp4_q8_1_row(reinterpret_cast<const NVFP4Block*>(base) + static_cast<int64_t>(row) * n_blocks,
+                                  sx, n_blocks, lane);
+    }
+};
+
+struct Q80F32Policy {
+    using Act = float;
+    static size_t smem_bytes(int n_act) { return expert_smem_bytes(n_act); }
+    static __device__ __forceinline__ int smem_u32_count(int n_act) { return n_act; }
+    static __device__ __forceinline__ int act_row_stride(int n_act) { return n_act; }
+    static __device__ __forceinline__ float dot_row(const uint8_t* base, int row, int n_blocks,
+                                                      const float* sx, int lane) {
+        const int64_t row_bytes = static_cast<int64_t>(n_blocks) * kQ8_0BlockBytes;
+        return dot_q8_0_f32_row(base + static_cast<int64_t>(row) * row_bytes, sx, n_blocks, lane);
+    }
+};
+
+struct Q80Q81Policy {
+    using Act = Q81Block;
+    static size_t smem_bytes(int n_act) { return expert_q8_smem_bytes(n_act); }
+    static __device__ __forceinline__ int smem_u32_count(int n_act) { return (n_act / 32) * 9; }
+    static __device__ __forceinline__ int act_row_stride(int n_act) { return n_act / 32; }
+    static __device__ __forceinline__ float dot_row(const uint8_t* base, int row, int n_blocks,
+                                                      const Q81Block* sx, int lane) {
+        const int64_t row_bytes = static_cast<int64_t>(n_blocks) * kQ8_0BlockBytes;
+        return dot_q8_0_q8_1_row(base + static_cast<int64_t>(row) * row_bytes, sx, n_blocks, lane);
+    }
+};
+
+// Grid (tiles, n_entries). Loads one token activation row (FP32 or Q8_1) into LDS, then each
+// wave writes kRowsPerWave SITU outputs. Gate row i and up row n_ff+i share that token.
+template <typename Policy>
+__global__ void gate_situ_fast_kernel(
     const ExpertEntry* __restrict__ entries,
-    const float* __restrict__ xbase,
+    const typename Policy::Act* __restrict__ xbase,
     float* __restrict__ ff,
     int n_ff,
     int n_embd,
@@ -337,57 +408,59 @@ __global__ void gate_situ_q8_kernel(
     float beta,
     float linear_beta)
 {
-    extern __shared__ float smem[];
+    extern __shared__ uint32_t smem_u32[];
     const ExpertEntry e = entries[blockIdx.y];
-    const float* x = xbase + static_cast<int64_t>(e.tok) * n_embd;
-    float* sx = smem;
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x)
-        sx[i] = x[i];
+    const int n_u32 = Policy::smem_u32_count(n_embd);
+    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(
+        xbase + static_cast<int64_t>(e.tok) * Policy::act_row_stride(n_embd));
+    for (int i = threadIdx.x; i < n_u32; i += blockDim.x)
+        smem_u32[i] = x_u32[i];
     __syncthreads();
 
+    const typename Policy::Act* sx = reinterpret_cast<const typename Policy::Act*>(smem_u32);
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const float gu_scale = e.scales[0];
-    const uint8_t* gu = e.gate_up;
-    const int64_t row_bytes = static_cast<int64_t>(n_blocks) * kQ8_0BlockBytes;
     #pragma unroll 1
     for (int r = 0; r < kRowsPerWave; ++r) {
         const int row = static_cast<int>(blockIdx.x) * kRowsPerBlock + wave * kRowsPerWave + r;
         if (row >= n_ff) continue;
-        const float g = dot_q8_row(gu + static_cast<int64_t>(row) * row_bytes, sx, n_blocks, lane) * gu_scale;
-        const float u = dot_q8_row(gu + static_cast<int64_t>(n_ff + row) * row_bytes, sx, n_blocks, lane) * gu_scale;
+        const float g = Policy::dot_row(e.gate_up, row, n_blocks, sx, lane) * gu_scale;
+        const float u = Policy::dot_row(e.gate_up, n_ff + row, n_blocks, sx, lane) * gu_scale;
         if (lane == 0)
             ff[static_cast<int64_t>(blockIdx.y) * n_ff + row] = situ_one(g, u, beta, linear_beta);
     }
 }
 
-__global__ void down_q8_kernel(
+// Grid (tiles, n_entries). Hidden activation row is in LDS; each wave writes kRowsPerWave outputs.
+template <typename Policy>
+__global__ void down_fast_kernel(
     const ExpertEntry* __restrict__ entries,
-    const float* __restrict__ ff,
+    const typename Policy::Act* __restrict__ ff_act,
     float* __restrict__ out,
     int n_embd,
     int n_ff,
     int n_blocks)
 {
-    extern __shared__ float smem[];
+    extern __shared__ uint32_t smem_u32[];
     const int entry = static_cast<int>(blockIdx.y);
     const ExpertEntry e = entries[entry];
-    const float* src = ff + static_cast<int64_t>(entry) * n_ff;
-    float* sh = smem;
-    for (int i = threadIdx.x; i < n_ff; i += blockDim.x)
-        sh[i] = src[i];
+    const int n_u32 = Policy::smem_u32_count(n_ff);
+    const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(
+        ff_act + static_cast<int64_t>(entry) * Policy::act_row_stride(n_ff));
+    for (int i = threadIdx.x; i < n_u32; i += blockDim.x)
+        smem_u32[i] = src_u32[i];
     __syncthreads();
 
+    const typename Policy::Act* sh = reinterpret_cast<const typename Policy::Act*>(smem_u32);
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const float down_scale = e.scales[1];
-    const uint8_t* dn = e.down;
-    const int64_t row_bytes = static_cast<int64_t>(n_blocks) * kQ8_0BlockBytes;
     #pragma unroll 1
     for (int r = 0; r < kRowsPerWave; ++r) {
         const int row = static_cast<int>(blockIdx.x) * kRowsPerBlock + wave * kRowsPerWave + r;
         if (row >= n_embd) continue;
-        const float y = dot_q8_row(dn + static_cast<int64_t>(row) * row_bytes, sh, n_blocks, lane) * down_scale;
+        const float y = Policy::dot_row(e.down, row, n_blocks, sh, lane) * down_scale;
         if (lane == 0)
             out[static_cast<int64_t>(entry) * n_embd + row] = y;
     }
@@ -564,26 +637,61 @@ bool launch_down_dispatch(int type, const ExpertEntry* entries, const float* ff,
     }
 }
 
-// gu_type/d_type are ggml ids, with 0 already normalized to NVFP4 by the caller.
-// Both-NVFP4 and both-Q8_0 keep the original kernels. Mixed pairs use the typed ones.
-void launch_expert_kernels(const ExpertEntry* entries, const float* x, float* ff, float* out,
-                           int n_entries, int n_ff, int n_embd, int gu_type, int d_type, cudaStream_t stream) {
+template <typename Policy>
+void launch_pair(const ExpertEntry* entries, const typename Policy::Act* x, float* ff,
+                 const typename Policy::Act* ff_act, float* out, int n_entries, int n_ff, int n_embd,
+                 int gu_blocks, int dn_blocks, cudaStream_t stream) {
     const int gu_tiles = (n_ff + kRowsPerBlock - 1) / kRowsPerBlock;
     const int dn_tiles = (n_embd + kRowsPerBlock - 1) / kRowsPerBlock;
-    const size_t gu_smem = expert_smem_bytes(n_embd);
-    const size_t dn_smem = expert_smem_bytes(n_ff);
+    gate_situ_fast_kernel<Policy><<<dim3(gu_tiles, n_entries), kThreads, Policy::smem_bytes(n_embd), stream>>>(
+        entries, x, ff, n_ff, n_embd, gu_blocks, kInkling2ActBeta, kInkling2ActLinearBeta);
+    down_fast_kernel<Policy><<<dim3(dn_tiles, n_entries), kThreads, Policy::smem_bytes(n_ff), stream>>>(
+        entries, ff_act, out, n_embd, n_ff, dn_blocks);
+}
+
+// gu_type/d_type are ggml ids, with 0 already normalized to NVFP4 by the caller.
+// When q8_dp4a is active (CUDA, native dot4 HIP, or RDNA1 with STRATA_RDNA1_SDWA_DOT),
+// both-NVFP4 and both-Q8_0 quantize activations to Q8_1 and accumulate via __dp4a.
+// Otherwise they keep the unquantized FP32 scalar kernels; mixed pairs keep dot_typed_block.
+void launch_expert_kernels(const ExpertEntry* entries, const float* x, uint8_t* q8_x, float* ff, uint8_t* q8_ff,
+                           float* out, int n_tok, int n_entries, int n_ff, int n_embd, int gu_type, int d_type,
+                           bool q8_dp4a, cudaStream_t stream) {
     if (gu_type == kGgmlTypeQ8_0 && d_type == kGgmlTypeQ8_0) {
-        gate_situ_q8_kernel<<<dim3(gu_tiles, n_entries), kThreads, gu_smem, stream>>>(
-            entries, x, ff, n_ff, n_embd, n_embd / kQ8_0BlockElems, kInkling2ActBeta, kInkling2ActLinearBeta);
-        down_q8_kernel<<<dim3(dn_tiles, n_entries), kThreads, dn_smem, stream>>>(
-            entries, ff, out, n_embd, n_ff, n_ff / kQ8_0BlockElems);
+        const int gu_blocks = n_embd / kQ8_0BlockElems;
+        const int dn_blocks = n_ff / kQ8_0BlockElems;
+        if (q8_dp4a) {
+            const auto* qx = reinterpret_cast<const Q81Block*>(q8_x);
+            const auto* qff = reinterpret_cast<const Q81Block*>(q8_ff);
+            strata::kernels::quantize_q8_1_rows(x, n_tok, n_embd, q8_x, stream);
+            gate_situ_fast_kernel<Q80Q81Policy><<<dim3((n_ff + kRowsPerBlock - 1) / kRowsPerBlock, n_entries),
+                                                  kThreads, Q80Q81Policy::smem_bytes(n_embd), stream>>>(
+                entries, qx, ff, n_ff, n_embd, gu_blocks, kInkling2ActBeta, kInkling2ActLinearBeta);
+            strata::kernels::quantize_q8_1_rows(ff, n_entries, n_ff, q8_ff, stream);
+            down_fast_kernel<Q80Q81Policy><<<dim3((n_embd + kRowsPerBlock - 1) / kRowsPerBlock, n_entries),
+                                             kThreads, Q80Q81Policy::smem_bytes(n_ff), stream>>>(
+                entries, qff, out, n_embd, n_ff, dn_blocks);
+        } else {
+            launch_pair<Q80F32Policy>(entries, x, ff, ff, out, n_entries, n_ff, n_embd, gu_blocks, dn_blocks, stream);
+        }
         return;
     }
     if (gu_type == kGgmlTypeNVFP4 && d_type == kGgmlTypeNVFP4) {
-        gate_situ_kernel<<<dim3(gu_tiles, n_entries), kThreads, gu_smem, stream>>>(
-            entries, x, ff, n_ff, n_embd, n_embd / kNVFP4BlockSize, kInkling2ActBeta, kInkling2ActLinearBeta);
-        down_kernel<<<dim3(dn_tiles, n_entries), kThreads, dn_smem, stream>>>(
-            entries, ff, out, n_embd, n_ff, n_ff / kNVFP4BlockSize);
+        const int gu_blocks = n_embd / kNVFP4BlockSize;
+        const int dn_blocks = n_ff / kNVFP4BlockSize;
+        if (q8_dp4a) {
+            const auto* qx = reinterpret_cast<const Q81Block*>(q8_x);
+            const auto* qff = reinterpret_cast<const Q81Block*>(q8_ff);
+            strata::kernels::quantize_q8_1_rows(x, n_tok, n_embd, q8_x, stream);
+            gate_situ_fast_kernel<Nvfp4Q81Policy><<<dim3((n_ff + kRowsPerBlock - 1) / kRowsPerBlock, n_entries),
+                                                    kThreads, Nvfp4Q81Policy::smem_bytes(n_embd), stream>>>(
+                entries, qx, ff, n_ff, n_embd, gu_blocks, kInkling2ActBeta, kInkling2ActLinearBeta);
+            strata::kernels::quantize_q8_1_rows(ff, n_entries, n_ff, q8_ff, stream);
+            down_fast_kernel<Nvfp4Q81Policy><<<dim3((n_embd + kRowsPerBlock - 1) / kRowsPerBlock, n_entries),
+                                               kThreads, Nvfp4Q81Policy::smem_bytes(n_ff), stream>>>(
+                entries, qff, out, n_embd, n_ff, dn_blocks);
+        } else {
+            launch_pair<Nvfp4F32Policy>(entries, x, ff, ff, out, n_entries, n_ff, n_embd, gu_blocks, dn_blocks, stream);
+        }
         return;
     }
     launch_gate_dispatch(gu_type, entries, x, ff, n_entries, n_ff, n_embd, stream);
@@ -592,8 +700,8 @@ void launch_expert_kernels(const ExpertEntry* entries, const float* x, float* ff
 
 #else
 
-void launch_expert_kernels(const ExpertEntry*, const float*, float*, float*,
-                           int, int, int, int, int, cudaStream_t) {}
+void launch_expert_kernels(const ExpertEntry*, const float*, uint8_t*, float*, uint8_t*, float*,
+                           int, int, int, int, int, int, bool, cudaStream_t) {}
 
 #endif
 
@@ -633,6 +741,8 @@ void release(strata_helper_device* d) {
         if (d->d_sum) cudaFree(d->d_sum);
         if (d->d_router_weights) cudaFree(d->d_router_weights);
         if (d->d_ff) cudaFree(d->d_ff);
+        if (d->d_q8_x) cudaFree(d->d_q8_x);
+        if (d->d_q8_ff) cudaFree(d->d_q8_ff);
         if (d->d_slot_scales) cudaFree(d->d_slot_scales);
         if (d->d_entries) cudaFree(d->d_entries);
         if (d->d_red_row) cudaFree(d->d_red_row);
@@ -669,6 +779,15 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
     d->n_expert = strata::inkling2::kInkling2NExpert;
     d->max_entries = p->max_entries;
     d->max_tokens = p->max_tokens;
+    {
+        cudaDeviceProp prop{};
+        if (!check(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties", err, cap)) return 1;
+#if defined(STRATA_USE_HIP)
+        d->q8_dp4a = strata::kernels::gfx_arch_uses_sdwa_or_dot4(prop.gcnArchName);
+#else
+        d->q8_dp4a = true;
+#endif
+    }
 
     DeviceScope scope(device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: cudaSetDevice: " + cudaGetErrorString(scope.status));
@@ -705,6 +824,8 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
         check(cudaMalloc((void**) &d->d_sum, T * H * sizeof(float)), "reduced result", err, cap) &&
         check(cudaMalloc((void**) &d->d_router_weights, H * d->n_expert * sizeof(float)), "router weights", err, cap) &&
         check(cudaMalloc((void**) &d->d_ff, CAP * FF * sizeof(float)), "hidden rows", err, cap) &&
+        (!d->q8_dp4a || check(cudaMalloc((void**) &d->d_q8_x, T * (H / 32) * 36), "input q8_1", err, cap)) &&
+        (!d->q8_dp4a || check(cudaMalloc((void**) &d->d_q8_ff, CAP * (FF / 32) * 36), "hidden q8_1", err, cap)) &&
         check(cudaMalloc((void**) &d->d_slot_scales, (size_t) p->n_slots * 2 * sizeof(float)), "slot scales", err, cap) &&
         check(cudaMalloc((void**) &d->d_entries, CAP * sizeof(ExpertEntry)), "entry table", err, cap) &&
         check(cudaHostAlloc((void**) &d->h_entries, CAP * sizeof(ExpertEntry), cudaHostAllocPortable), "entry staging", err, cap) &&
@@ -921,9 +1042,10 @@ int launch_impl(strata_helper_device* d, const strata_helper_launch* L, const fl
         }
     }
 
-    // Two kernels for the whole launch: gate+SITU for every entry, then down for every entry.
-    launch_expert_kernels(d->d_entries, d->d_x, d->d_ff, d->d_out, L->n_entries,
-                          static_cast<int>(d->n_ff_exp), static_cast<int>(d->n_embd), gu_type, d_type, d->stream);
+    // Two quantize+compute passes for Q8_1+dp4a: gate+SITU for every entry, then down for every entry.
+    launch_expert_kernels(d->d_entries, d->d_x, d->d_q8_x, d->d_ff, d->d_q8_ff, d->d_out, L->n_tok,
+                          L->n_entries, static_cast<int>(d->n_ff_exp), static_cast<int>(d->n_embd), gu_type, d_type,
+                          d->q8_dp4a, d->stream);
     if (!check(cudaGetLastError(), "expert kernels", err, cap)) return 1;
 #endif
 
