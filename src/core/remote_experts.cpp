@@ -247,7 +247,8 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
 
 bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                           int64_t k, const int32_t* kind, const int32_t* primary_res,
-                          std::string& err) {
+                          std::string& err, int32_t group) {
+    if (group != 0) { err = "CUDA" + std::to_string(device_) + " experts: no independent launch slots"; return false; }
     // cumulative host time in here (staging and launches), reported per request by the driver
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
@@ -336,7 +337,8 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     return true;
 }
 
-bool RemoteExperts::finish(float* out, std::string& err) {
+bool RemoteExperts::finish(float* out, std::string& err, int32_t group) {
+    if (group != 0) { err = "CUDA" + std::to_string(device_) + " experts: no independent launch slots"; return false; }
     if (group_id_.empty()) return true;
     const bool was_reduced = reduced_;
     reduced_ = false;

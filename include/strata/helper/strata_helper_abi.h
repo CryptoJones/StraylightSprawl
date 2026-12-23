@@ -32,6 +32,7 @@ extern "C" {
 #define STRATA_HELPER_ABI_VERSION 1u
 #define STRATA_HELPER_ENTRY_SYMBOL "strata_helper_api_v1"
 #define STRATA_HELPER_CAP_REDUCE 1u
+#define STRATA_HELPER_CAP_PIPELINE 2u
 
 /* One open device of one worker: opaque to the engine. */
 typedef struct strata_helper_device strata_helper_device;
@@ -103,6 +104,19 @@ typedef struct strata_helper_api {
     int (*begin_reduced)(strata_helper_device* dev, const strata_helper_launch* launch,
                          const float* weights, const int32_t* orig_row, int32_t k,
                          char* err, size_t cap);
+
+    /* Optional v1 tail: independent launch slots (STRATA_HELPER_CAP_PIPELINE).
+     * Slot 0 is the legacy begin()/finish() launch; slots 1 .. pipeline_slots-1 have their own stream, staging
+     * buffers, pending flag and row buffer.  A slot's rows stay valid until that slot's next begin or close(), so
+     * one slot may still be in flight while another is started or finished.  finish_slot() waits ONLY its slot. */
+    int32_t pipeline_slots;          /* >= 2 when STRATA_HELPER_CAP_PIPELINE is set */
+    int (*begin_slot)(strata_helper_device* dev, int32_t slot, const strata_helper_launch* launch,
+                      char* err, size_t cap);
+    int (*begin_reduced_slot)(strata_helper_device* dev, int32_t slot, const strata_helper_launch* launch,
+                              const float* weights, const int32_t* orig_row, int32_t k,
+                              char* err, size_t cap);
+    int (*finish_slot)(strata_helper_device* dev, int32_t slot, const float** rows,
+                       char* err, size_t cap);
 } strata_helper_api;
 
 /* The one exported symbol of a worker library. */

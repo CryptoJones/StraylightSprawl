@@ -171,3 +171,25 @@ not yet combined with the peer's rows. Mapped host buffers gain
 context write them. The tier size is manual for now (`--peer-reserve-mib`,
 `--peer-slots`); automatic sizing on small cards wants the buffer lending of
 #216 and is a follow-up.
+
+## Helper launch slots (`STRATA_HELPER_CAP_PIPELINE`)
+
+A worker library can advertise independent launch slots through the optional
+v1 ABI tail: `pipeline_slots`, `begin_slot`, `begin_reduced_slot` and
+`finish_slot`. Slot 0 is the legacy `begin()`/`finish()` stream; each other slot
+has its own stream, staging buffers and returned-row buffer, and
+`finish_slot()` waits only that slot. `ForeignExperts` keeps a per-launch
+record for each group (`owned_`, `original_row_`, `n_tok_`, reduced flag), so a
+verify window's two independent token groups can use different worker streams;
+`--remote-expert-opt`'s per-window state still makes pipelined windows refuse
+the optimization (`src/core/verify.cpp`, `capture_all`).
+
+`libstrata_helper_cpu_reference.so` and `libstrata_helper_hip.so` advertise two
+slots. A worker whose API table ends before the new tail remains a single-pending
+worker: all groups use slot 0 and nothing about the old contract changes.
+
+These slots do not overlap the 48 MoE visits of one native `--inkling2` token.
+Visit L+1's activation depends on visit L's helper rows (`shortconv` consumes
+`d_moe_out_`), so same-token visits are a causal chain; overlapping them would
+require speculating the residual. Slots are for independent token groups, not
+for a single token's layer loop.

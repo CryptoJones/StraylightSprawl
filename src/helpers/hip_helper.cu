@@ -35,7 +35,6 @@ constexpr const char* kBackend = "hip";
 #else
 constexpr const char* kBackend = "cuda-worker";   // the same file built with nvcc: a CUDA worker for the loader's tests
 #endif
-
 struct Meta {   // one contiguous upload per layer, as RemoteMeta
     unsigned long long* ptr;
     int32_t* start;
@@ -76,33 +75,39 @@ struct strata_helper_device {
     std::vector<uint64_t> slot_off;      // n_slots + 1
     std::vector<int64_t> slot_bytes;
     uint64_t arena_bytes = 0;
-    // streams and buffers
-    cudaStream_t stream = nullptr;
-    float* h_x = nullptr;                // pinned: max_tokens * n_embd
-    float* h_out = nullptr;              // pinned: max_entries * n_embd
-    float* d_x = nullptr;
-    float* d_out = nullptr;
-    float* d_sum = nullptr;              // reduced output: max_tokens * n_embd
-    uint8_t* d_q8 = nullptr;
-    float* d_scales = nullptr;
-    void* d_scratch = nullptr;
-    void* d_meta = nullptr; size_t meta_bytes = 0;
-    void* h_meta = nullptr;              // pinned staging of the metadata
-    Meta dm{}, hm{};
-    int64_t cap = 0;                     // max_entries
-    int64_t red_cap = 0;                 // capacity in (n_tok * k) entries for reduction metadata
-    // per launch
-    int32_t n_entries = 0;
-    bool pending = false;
+    // Independent launch slots: each has its own stream and staging buffers, so a slot may be in flight
+    // while another is started or finished.  Slot 0 is the legacy begin()/finish() launch.
+    static constexpr int32_t kSlots = 2;
+    struct LaunchSlot {
+        cudaStream_t stream = nullptr;
+        float* h_x = nullptr;                // pinned: max_tokens * n_embd
+        float* h_out = nullptr;              // pinned: max(max_entries, max_tokens) * n_embd
+        float* d_x = nullptr;
+        float* d_out = nullptr;
+        float* d_sum = nullptr;              // reduced output: max_tokens * n_embd
+        uint8_t* d_q8 = nullptr;
+        float* d_scales = nullptr;
+        void* d_scratch = nullptr;
+        void* d_meta = nullptr; size_t meta_bytes = 0;
+        void* h_meta = nullptr;              // pinned staging of the metadata
+        Meta dm{}, hm{};
+        int64_t cap = 0;                     // max_entries
+        int64_t red_cap = 0;                 // capacity in (n_tok * k) entries for reduction metadata
+        int32_t n_entries = 0;
+        bool pending = false;
+        cudaEvent_t ev[4] = {};
+        double stage_us = 0.0;
+        int32_t timed_tok = 0;
+    };
+    LaunchSlot slots[kSlots];
     std::vector<uint8_t> staging;        // verify read-back
     // STRATA_HELPER_TIMING=1: per-launch phase times on stderr (events around the copies and the kernels)
     bool timing = false;
-    cudaEvent_t ev[4] = {};
-    double stage_us = 0.0;
-    int32_t timed_tok = 0;
 };
 
 namespace {
+using LaunchSlot = strata_helper_device::LaunchSlot;
+
 size_t align256(size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 size_t meta_layout(int64_t cap, Meta& m, uint8_t* base) {
@@ -163,20 +168,23 @@ void release(strata_helper_device* d) {
     if (!d) return;
     DeviceScope scope(d->device);
     if (scope.ok) {
-        if (d->stream) cudaStreamSynchronize(d->stream);
+        for (auto& s : d->slots)
+            if (s.stream) cudaStreamSynchronize(s.stream);
         if (d->arena) cudaFree(d->arena);
-        if (d->d_x) cudaFree(d->d_x);
-        if (d->d_out) cudaFree(d->d_out);
-        if (d->d_sum) cudaFree(d->d_sum);
-        if (d->d_q8) cudaFree(d->d_q8);
-        if (d->d_scales) cudaFree(d->d_scales);
-        if (d->d_scratch) cudaFree(d->d_scratch);
-        if (d->d_meta) cudaFree(d->d_meta);
-        if (d->h_x) cudaFreeHost(d->h_x);
-        if (d->h_out) cudaFreeHost(d->h_out);
-        if (d->h_meta) cudaFreeHost(d->h_meta);
-        for (cudaEvent_t& e : d->ev) if (e) cudaEventDestroy(e);
-        if (d->stream) cudaStreamDestroy(d->stream);
+        for (auto& s : d->slots) {
+            if (s.d_x) cudaFree(s.d_x);
+            if (s.d_out) cudaFree(s.d_out);
+            if (s.d_sum) cudaFree(s.d_sum);
+            if (s.d_q8) cudaFree(s.d_q8);
+            if (s.d_scales) cudaFree(s.d_scales);
+            if (s.d_scratch) cudaFree(s.d_scratch);
+            if (s.d_meta) cudaFree(s.d_meta);
+            if (s.h_x) cudaFreeHost(s.h_x);
+            if (s.h_out) cudaFreeHost(s.h_out);
+            if (s.h_meta) cudaFreeHost(s.h_meta);
+            for (cudaEvent_t& e : s.ev) if (e) cudaEventDestroy(e);
+            if (s.stream) cudaStreamDestroy(s.stream);
+        }
     }
     delete d;
 }
@@ -191,7 +199,7 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
     d->device = device;
     d->n_embd = p->n_embd; d->n_ff = p->n_ff; d->max_entries = p->max_entries; d->max_tokens = p->max_tokens;
     d->native = p->native != 0;
-    d->cap = p->max_entries;
+    for (auto& s : d->slots) s.cap = p->max_entries;
     DeviceScope scope(device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: cudaSetDevice: " + cudaGetErrorString(scope.status));
     d->slot_off.resize((size_t) p->n_slots + 1);
@@ -211,31 +219,39 @@ int w_open(int device, const strata_helper_open_params* p, strata_helper_device*
     const size_t H = (size_t) p->n_embd, FF = (size_t) p->n_ff, CAP = (size_t) p->max_entries, T = (size_t) p->max_tokens;
     const size_t scratch = std::max<size_t>((size_t) strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) CAP, (int64_t) H, (int64_t) FF),
                                             strata::kernels::native_expert_scratch_bytes((int64_t) CAP, (int64_t) FF));
-    Meta probe{}; d->meta_bytes = meta_layout((int64_t) CAP, probe, nullptr);
-    d->red_cap = std::max<int64_t>((int64_t) CAP, (int64_t) T * 16);
-    const size_t total_meta_bytes = d->meta_bytes + red_meta_bytes(d->red_cap);
+    Meta probe{};
+    const size_t meta_bytes = meta_layout((int64_t) CAP, probe, nullptr);
+    const int64_t red_cap = std::max<int64_t>((int64_t) CAP, (int64_t) T * 16);
+    const size_t total_meta_bytes = meta_bytes + red_meta_bytes(red_cap);
     const size_t out_rows = std::max(CAP, T);
-    const bool ok =
-        check(cudaMalloc((void**) &d->arena, off), "slot arena", err, cap) &&
-        check(cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking), "stream", err, cap) &&
-        check(cudaHostAlloc((void**) &d->h_x, T * H * sizeof(float), cudaHostAllocPortable), "input staging", err, cap) &&
-        check(cudaHostAlloc((void**) &d->h_out, out_rows * H * sizeof(float), cudaHostAllocPortable), "result staging", err, cap) &&
-        check(cudaHostAlloc(&d->h_meta, total_meta_bytes, cudaHostAllocPortable), "metadata staging", err, cap) &&
-        check(cudaMalloc((void**) &d->d_x, T * H * sizeof(float)), "input", err, cap) &&
-        check(cudaMalloc((void**) &d->d_out, CAP * H * sizeof(float)), "result", err, cap) &&
-        check(cudaMalloc((void**) &d->d_sum, T * H * sizeof(float)), "reduced result", err, cap) &&
-        check(cudaMalloc((void**) &d->d_q8, CAP * (H / 32) * 36), "activation", err, cap) &&
-        check(cudaMalloc((void**) &d->d_scales, CAP * (H / 32) * sizeof(float)), "activation scales", err, cap) &&
-        check(cudaMalloc(&d->d_scratch, scratch), "scratch", err, cap) &&
-        check(cudaMalloc(&d->d_meta, total_meta_bytes), "group metadata", err, cap);
-    if (!ok) return 1;
+    bool ok = check(cudaMalloc((void**) &d->arena, off), "slot arena", err, cap);
+    for (auto& s : d->slots) {
+        if (!ok) break;
+        s.meta_bytes = meta_bytes;
+        s.red_cap = red_cap;
+        ok = check(cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking), "stream", err, cap) &&
+             check(cudaHostAlloc((void**) &s.h_x, T * H * sizeof(float), cudaHostAllocPortable), "input staging", err, cap) &&
+             check(cudaHostAlloc((void**) &s.h_out, out_rows * H * sizeof(float), cudaHostAllocPortable), "result staging", err, cap) &&
+             check(cudaHostAlloc(&s.h_meta, total_meta_bytes, cudaHostAllocPortable), "metadata staging", err, cap) &&
+             check(cudaMalloc((void**) &s.d_x, T * H * sizeof(float)), "input", err, cap) &&
+             check(cudaMalloc((void**) &s.d_out, CAP * H * sizeof(float)), "result", err, cap) &&
+             check(cudaMalloc((void**) &s.d_sum, T * H * sizeof(float)), "reduced result", err, cap) &&
+             check(cudaMalloc((void**) &s.d_q8, CAP * (H / 32) * 36), "activation", err, cap) &&
+             check(cudaMalloc((void**) &s.d_scales, CAP * (H / 32) * sizeof(float)), "activation scales", err, cap) &&
+             check(cudaMalloc(&s.d_scratch, scratch), "scratch", err, cap) &&
+             check(cudaMalloc(&s.d_meta, total_meta_bytes), "group metadata", err, cap);
+        if (!ok) return 1;
+    }
     if (const char* t = std::getenv("STRATA_HELPER_TIMING"); t && t[0] == '1') {
         d->timing = true;
-        for (cudaEvent_t& e : d->ev)
-            if (!check(cudaEventCreate(&e), "timing event", err, cap)) return 1;
+        for (auto& s : d->slots)
+            for (cudaEvent_t& e : s.ev)
+                if (!check(cudaEventCreate(&e), "timing event", err, cap)) return 1;
     }
-    meta_layout((int64_t) CAP, d->dm, (uint8_t*) d->d_meta);
-    meta_layout((int64_t) CAP, d->hm, (uint8_t*) d->h_meta);
+    for (auto& s : d->slots) {
+        meta_layout((int64_t) CAP, s.dm, (uint8_t*) s.d_meta);
+        meta_layout((int64_t) CAP, s.hm, (uint8_t*) s.h_meta);
+    }
     *out = d.release();
     return 0;
 }
@@ -250,6 +266,8 @@ int w_fill_slot(strata_helper_device* d, int32_t slot, const uint8_t* blob, int6
     if (!slot_ok(d, slot, bytes) || !blob) return fail(err, cap, std::string(kBackend) + " worker: fill of a bad slot or size");
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
+    for (auto& s : d->slots)
+        if (s.pending && !check(cudaStreamSynchronize(s.stream), "fill wait", err, cap)) return 1;
     // blocking, from pageable host memory: the engine's arena is the CUDA runtime's, never registered here
     return check(cudaMemcpy(d->arena + d->slot_off[(size_t) slot], blob, (size_t) bytes, cudaMemcpyHostToDevice), "fill", err, cap) ? 0 : 1;
 }
@@ -258,7 +276,8 @@ int w_read_slot(strata_helper_device* d, int32_t slot, uint8_t* dst, int64_t byt
     if (!slot_ok(d, slot, bytes) || !dst) return fail(err, cap, std::string(kBackend) + " worker: read of a bad slot or size");
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
-    if (d->pending && !check(cudaStreamSynchronize(d->stream), "read wait", err, cap)) return 1;
+    for (auto& s : d->slots)
+        if (s.pending && !check(cudaStreamSynchronize(s.stream), "read wait", err, cap)) return 1;
     return check(cudaMemcpy(dst, d->arena + d->slot_off[(size_t) slot], (size_t) bytes, cudaMemcpyDeviceToHost), "read", err, cap) ? 0 : 1;
 }
 
@@ -273,12 +292,12 @@ int w_verify_slot(strata_helper_device* d, int32_t slot, const uint8_t* blob, in
     return 0;
 }
 
-bool ensure_red_meta(strata_helper_device* d, int64_t nk, char* err, size_t cap) {
-    if (nk <= d->red_cap) return true;
+bool ensure_red_meta(strata_helper_device* d, LaunchSlot& s, int64_t nk, char* err, size_t cap) {
+    if (nk <= s.red_cap) return true;
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed"), false;
-    if (!check(cudaStreamSynchronize(d->stream), "sync before meta grow", err, cap)) return false;
-    const size_t total = d->meta_bytes + red_meta_bytes(nk);
+    if (!check(cudaStreamSynchronize(s.stream), "sync before meta grow", err, cap)) return false;
+    const size_t total = s.meta_bytes + red_meta_bytes(nk);
     void* nh = nullptr;
     void* nd = nullptr;
     if (!check(cudaHostAlloc(&nh, total, cudaHostAllocPortable), "metadata staging grow", err, cap) ||
@@ -286,37 +305,37 @@ bool ensure_red_meta(strata_helper_device* d, int64_t nk, char* err, size_t cap)
         if (nh) cudaFreeHost(nh);
         return false;
     }
-    if (d->h_meta) cudaFreeHost(d->h_meta);
-    if (d->d_meta) cudaFree(d->d_meta);
-    d->h_meta = nh;
-    d->d_meta = nd;
-    d->red_cap = nk;
-    meta_layout((int64_t) d->cap, d->dm, (uint8_t*) d->d_meta);
-    meta_layout((int64_t) d->cap, d->hm, (uint8_t*) d->h_meta);
+    if (s.h_meta) cudaFreeHost(s.h_meta);
+    if (s.d_meta) cudaFree(s.d_meta);
+    s.h_meta = nh;
+    s.d_meta = nd;
+    s.red_cap = nk;
+    meta_layout((int64_t) s.cap, s.dm, (uint8_t*) s.d_meta);
+    meta_layout((int64_t) s.cap, s.hm, (uint8_t*) s.h_meta);
     return true;
 }
 
-int launch_grouped(strata_helper_device* d, const strata_helper_launch* L, const float* weights,
+int launch_grouped(strata_helper_device* d, LaunchSlot& s, const strata_helper_launch* L, const float* weights,
                    const int32_t* orig_row, int32_t k, bool reduced, char* err, size_t cap) {
     if (!d || !L || !L->x || L->n_tok <= 0 || L->n_tok > d->max_tokens || L->n_entries < 0 || L->n_entries > d->max_entries ||
         L->n_groups < 0 || L->n_groups > d->max_entries)
         return fail(err, cap, std::string(kBackend) + " worker: a launch outside the opened bounds");
     if (reduced && (k <= 0 || !weights || (L->n_entries > 0 && !orig_row)))
         return fail(err, cap, std::string(kBackend) + " worker: bad begin_reduced arguments");
-    d->n_entries = L->n_entries;
-    d->pending = false;
+    s.n_entries = L->n_entries;
+    s.pending = false;
     const size_t H = (size_t) d->n_embd;
     if (L->n_entries == 0) {
-        if (reduced) std::memset(d->h_out, 0, (size_t) L->n_tok * H * sizeof(float));
-        d->pending = true;
+        if (reduced) std::memset(s.h_out, 0, (size_t) L->n_tok * H * sizeof(float));
+        s.pending = true;
         return 0;
     }
     const int64_t nk = reduced ? L->n_tok * (int64_t) k : 0;
     const size_t red_row_off = reduced ? align256((size_t) nk * sizeof(int32_t)) : 0;
-    const size_t meta_copy_bytes = d->meta_bytes + (reduced ? red_row_off + (size_t) nk * sizeof(float) : 0);
-    if (reduced && !ensure_red_meta(d, nk, err, cap)) return 1;
+    const size_t meta_copy_bytes = s.meta_bytes + (reduced ? red_row_off + (size_t) nk * sizeof(float) : 0);
+    if (reduced && !ensure_red_meta(d, s, nk, err, cap)) return 1;
     const auto t_stage = std::chrono::steady_clock::now();
-    std::memcpy(d->h_x, L->x, (size_t) L->n_tok * H * sizeof(float));
+    std::memcpy(s.h_x, L->x, (size_t) L->n_tok * H * sizeof(float));
     // The S2 grouped kernels keep at most GMAX = 8 entries of a group and drop the rest without a word
     // (s2_expert_grouped.cu); the engine never sends more (a verify window is <= 8 tokens), but a longer window
     // must not come back with stale rows, so an S2 group is cut into runs of 8 here, the same slot repeated.
@@ -332,23 +351,23 @@ int launch_grouped(strata_helper_device* d, const strata_helper_launch* L, const
         const unsigned long long ptr = (unsigned long long) (d->arena + d->slot_off[(size_t) slot]);
         const int32_t run = d->native ? std::max<int32_t>(1, L->start[g + 1] - L->start[g]) : kS2GroupMax;
         for (int32_t at = L->start[g]; at < L->start[g + 1] || at == L->start[g]; at += run) {
-            if (n_groups >= d->cap) return fail(err, cap, std::string(kBackend) + " worker: more groups than the opened entries");
-            d->hm.ptr[n_groups] = ptr;
-            d->hm.start[n_groups] = at;
+            if (n_groups >= s.cap) return fail(err, cap, std::string(kBackend) + " worker: more groups than the opened entries");
+            s.hm.ptr[n_groups] = ptr;
+            s.hm.start[n_groups] = at;
             ++n_groups;
             if (at + run >= L->start[g + 1]) break;
         }
     }
-    d->hm.start[n_groups] = L->n_entries;
+    s.hm.start[n_groups] = L->n_entries;
     for (int32_t i = 0; i < L->n_entries; ++i) {
         if (L->tok[i] < 0 || L->tok[i] >= L->n_tok) return fail(err, cap, std::string(kBackend) + " worker: a launch entry names a token outside the window");
-        d->hm.dst[i] = i;   // packed output rows, in entry order
-        d->hm.tok[i] = L->tok[i];
+        s.hm.dst[i] = i;   // packed output rows, in entry order
+        s.hm.tok[i] = L->tok[i];
     }
-    *d->hm.count = n_groups;
+    *s.hm.count = n_groups;
     if (reduced) {
-        auto* h_row = (int32_t*) ((uint8_t*) d->h_meta + d->meta_bytes);
-        auto* h_w = (float*) ((uint8_t*) d->h_meta + d->meta_bytes + red_row_off);
+        auto* h_row = (int32_t*) ((uint8_t*) s.h_meta + s.meta_bytes);
+        auto* h_w = (float*) ((uint8_t*) s.h_meta + s.meta_bytes + red_row_off);
         std::fill(h_row, h_row + nk, -1);
         for (int32_t i = 0; i < L->n_entries; ++i) {
             const int32_t r = orig_row[i];
@@ -359,74 +378,108 @@ int launch_grouped(strata_helper_device* d, const strata_helper_launch* L, const
     }
     DeviceScope scope(d->device);
     if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
-    const cudaStream_t s = d->stream;
+    const cudaStream_t stream = s.stream;
     if (d->timing) {
-        d->stage_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_stage).count();
-        d->timed_tok = (int32_t) L->n_tok;
-        cudaEventRecord(d->ev[0], s);
+        s.stage_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_stage).count();
+        s.timed_tok = (int32_t) L->n_tok;
+        cudaEventRecord(s.ev[0], stream);
     }
-    if (!check(cudaMemcpyAsync(d->d_x, d->h_x, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, cap) ||
-        !check(cudaMemcpyAsync(d->d_meta, d->h_meta, meta_copy_bytes, cudaMemcpyHostToDevice, s), "copy group metadata", err, cap))
+    if (!check(cudaMemcpyAsync(s.d_x, s.h_x, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyHostToDevice, stream), "copy input", err, cap) ||
+        !check(cudaMemcpyAsync(s.d_meta, s.h_meta, meta_copy_bytes, cudaMemcpyHostToDevice, stream), "copy group metadata", err, cap))
         return 1;
-    if (d->timing) cudaEventRecord(d->ev[1], s);
+    if (d->timing) cudaEventRecord(s.ev[1], stream);
     if (d->native) {
-        strata::kernels::quantize_q8_1_rows(d->d_x, L->n_tok, (int64_t) H, d->d_q8, s);
+        strata::kernels::quantize_q8_1_rows(s.d_x, L->n_tok, (int64_t) H, s.d_q8, stream);
         auto lay = strata::kernels::native_expert_layout(L->gu_type, L->d_type, d->n_embd, d->n_ff);
-        strata::kernels::native_expert_grouped(lay, d->dm.ptr, d->dm.start, d->dm.count, d->dm.dst, d->dm.tok,
-                                               n_groups, (int64_t) L->n_entries, d->d_q8, d->d_scratch, d->d_out, s);
+        strata::kernels::native_expert_grouped(lay, s.dm.ptr, s.dm.start, s.dm.count, s.dm.dst, s.dm.tok,
+                                               n_groups, (int64_t) L->n_entries, s.d_q8, s.d_scratch, s.d_out, stream);
     } else {
-        strata::kernels::quantize_q8_0_scaled(d->d_x, d->d_q8, d->d_scales, L->n_tok * (int64_t) H, s);
-        strata::kernels::moe_grouped_s2(d->dm.ptr, d->dm.start, d->dm.count, d->dm.dst, d->dm.tok,
-                                        n_groups, (int64_t) L->n_entries, d->d_q8, d->d_scales, d->d_scratch, d->d_out, s);
+        strata::kernels::quantize_q8_0_scaled(s.d_x, s.d_q8, s.d_scales, L->n_tok * (int64_t) H, stream);
+        strata::kernels::moe_grouped_s2(s.dm.ptr, s.dm.start, s.dm.count, s.dm.dst, s.dm.tok,
+                                        n_groups, (int64_t) L->n_entries, s.d_q8, s.d_scales, s.d_scratch, s.d_out, stream);
     }
     if (!check(cudaGetLastError(), "expert kernels", err, cap)) return 1;
     if (reduced) {
-        const auto* d_row = (const int32_t*) ((const uint8_t*) d->d_meta + d->meta_bytes);
-        const auto* d_w = (const float*) ((const uint8_t*) d->d_meta + d->meta_bytes + red_row_off);
-        reduce_experts_kernel<<<dim3((unsigned) ((H + 255) / 256), (unsigned) L->n_tok), 256, 0, s>>>(
-            d->d_out, d_row, d_w, (int32_t) L->n_tok, k, (int64_t) H, d->d_sum);
+        const auto* d_row = (const int32_t*) ((const uint8_t*) s.d_meta + s.meta_bytes);
+        const auto* d_w = (const float*) ((const uint8_t*) s.d_meta + s.meta_bytes + red_row_off);
+        reduce_experts_kernel<<<dim3((unsigned) ((H + 255) / 256), (unsigned) L->n_tok), 256, 0, stream>>>(
+            s.d_out, d_row, d_w, (int32_t) L->n_tok, k, (int64_t) H, s.d_sum);
         if (!check(cudaGetLastError(), "reduce kernel", err, cap)) return 1;
-        if (d->timing) cudaEventRecord(d->ev[2], s);
-        if (!check(cudaMemcpyAsync(d->h_out, d->d_sum, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyDeviceToHost, s),
+        if (d->timing) cudaEventRecord(s.ev[2], stream);
+        if (!check(cudaMemcpyAsync(s.h_out, s.d_sum, (size_t) L->n_tok * H * sizeof(float), cudaMemcpyDeviceToHost, stream),
                    "copy reduced results", err, cap))
             return 1;
     } else {
-        if (d->timing) cudaEventRecord(d->ev[2], s);
-        if (!check(cudaMemcpyAsync(d->h_out, d->d_out, (size_t) L->n_entries * H * sizeof(float), cudaMemcpyDeviceToHost, s),
+        if (d->timing) cudaEventRecord(s.ev[2], stream);
+        if (!check(cudaMemcpyAsync(s.h_out, s.d_out, (size_t) L->n_entries * H * sizeof(float), cudaMemcpyDeviceToHost, stream),
                    "copy results", err, cap))
             return 1;
     }
-    if (d->timing) cudaEventRecord(d->ev[3], s);
-    d->pending = true;
+    if (d->timing) cudaEventRecord(s.ev[3], stream);
+    s.pending = true;
     return 0;
 }
 
+LaunchSlot* launch_of(strata_helper_device* d, int32_t slot) {
+    if (!d || slot < 0 || slot >= strata_helper_device::kSlots) return nullptr;
+    return &d->slots[slot];
+}
+
 int w_begin(strata_helper_device* d, const strata_helper_launch* L, char* err, size_t cap) {
-    return launch_grouped(d, L, nullptr, nullptr, 0, false, err, cap);
+    LaunchSlot* s = launch_of(d, 0);
+    return s ? launch_grouped(d, *s, L, nullptr, nullptr, 0, false, err, cap)
+             : fail(err, cap, std::string(kBackend) + " worker: no launch slot 0");
+}
+
+int w_begin_slot(strata_helper_device* d, int32_t slot, const strata_helper_launch* L, char* err, size_t cap) {
+    LaunchSlot* s = launch_of(d, slot);
+    return s ? launch_grouped(d, *s, L, nullptr, nullptr, 0, false, err, cap)
+             : fail(err, cap, std::string(kBackend) + " worker: bad launch slot");
 }
 
 int w_begin_reduced(strata_helper_device* d, const strata_helper_launch* L, const float* weights,
                     const int32_t* orig_row, int32_t k, char* err, size_t cap) {
-    return launch_grouped(d, L, weights, orig_row, k, true, err, cap);
+    LaunchSlot* s = launch_of(d, 0);
+    return s ? launch_grouped(d, *s, L, weights, orig_row, k, true, err, cap)
+             : fail(err, cap, std::string(kBackend) + " worker: no launch slot 0");
+}
+
+int w_begin_reduced_slot(strata_helper_device* d, int32_t slot, const strata_helper_launch* L, const float* weights,
+                         const int32_t* orig_row, int32_t k, char* err, size_t cap) {
+    LaunchSlot* s = launch_of(d, slot);
+    return s ? launch_grouped(d, *s, L, weights, orig_row, k, true, err, cap)
+             : fail(err, cap, std::string(kBackend) + " worker: bad launch slot");
+}
+
+int finish_impl(strata_helper_device* d, LaunchSlot& s, const float** rows, char* err, size_t cap) {
+    if (!d || !rows) return fail(err, cap, std::string(kBackend) + " worker: bad finish arguments");
+    if (!s.pending) return fail(err, cap, std::string(kBackend) + " worker: finish without a begin");
+    s.pending = false;
+    if (s.n_entries > 0) {
+        DeviceScope scope(d->device);
+        if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
+        if (!check(cudaStreamSynchronize(s.stream), "finish", err, cap)) return 1;
+        if (d->timing) {
+            float ms[3] = {};
+            for (int i = 0; i < 3; ++i) cudaEventElapsedTime(&ms[i], s.ev[i], s.ev[i + 1]);
+            std::fprintf(stderr, "helper-timing backend=%s n_tok=%d entries=%d stage_us=%.1f h2d_us=%.1f kernel_us=%.1f d2h_us=%.1f\n",
+                         kBackend, (int) s.timed_tok, (int) s.n_entries, s.stage_us, 1e3 * ms[0], 1e3 * ms[1], 1e3 * ms[2]);
+        }
+    }
+    *rows = s.h_out;
+    return 0;
 }
 
 int w_finish(strata_helper_device* d, const float** rows, char* err, size_t cap) {
-    if (!d || !rows) return fail(err, cap, std::string(kBackend) + " worker: bad finish arguments");
-    if (!d->pending) return fail(err, cap, std::string(kBackend) + " worker: finish without a begin");
-    d->pending = false;
-    if (d->n_entries > 0) {
-        DeviceScope scope(d->device);
-        if (!scope.ok) return fail(err, cap, std::string(kBackend) + " worker: device switch failed");
-        if (!check(cudaStreamSynchronize(d->stream), "finish", err, cap)) return 1;
-        if (d->timing) {
-            float ms[3] = {};
-            for (int i = 0; i < 3; ++i) cudaEventElapsedTime(&ms[i], d->ev[i], d->ev[i + 1]);
-            std::fprintf(stderr, "helper-timing backend=%s n_tok=%d entries=%d stage_us=%.1f h2d_us=%.1f kernel_us=%.1f d2h_us=%.1f\n",
-                         kBackend, (int) d->timed_tok, (int) d->n_entries, d->stage_us, 1e3 * ms[0], 1e3 * ms[1], 1e3 * ms[2]);
-        }
-    }
-    *rows = d->h_out;
-    return 0;
+    LaunchSlot* s = launch_of(d, 0);
+    return s ? finish_impl(d, *s, rows, err, cap)
+             : fail(err, cap, std::string(kBackend) + " worker: no launch slot 0");
+}
+
+int w_finish_slot(strata_helper_device* d, int32_t slot, const float** rows, char* err, size_t cap) {
+    LaunchSlot* s = launch_of(d, slot);
+    return s ? finish_impl(d, *s, rows, err, cap)
+             : fail(err, cap, std::string(kBackend) + " worker: bad launch slot");
 }
 
 double w_gib(strata_helper_device* d) { return d ? (double) d->arena_bytes / 1073741824.0 : 0.0; }
@@ -435,7 +488,8 @@ const strata_helper_api kApi = {
     STRATA_HELPER_ABI_VERSION, (uint32_t) sizeof(strata_helper_api), kBackend,
     w_device_count, w_device_name, w_preflight, w_open, w_close,
     w_fill_slot, w_verify_slot, w_read_slot, w_begin, w_finish, w_gib,
-    STRATA_HELPER_CAP_REDUCE, w_begin_reduced,
+    STRATA_HELPER_CAP_REDUCE | STRATA_HELPER_CAP_PIPELINE, w_begin_reduced,
+    strata_helper_device::kSlots, w_begin_slot, w_begin_reduced_slot, w_finish_slot,
 };
 }  // namespace
 
