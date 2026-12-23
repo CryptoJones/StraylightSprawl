@@ -2403,6 +2403,8 @@ int run_inkling2_cli(const Options& o) {
         if (const auto* fx = session.foreign_experts()) {
             std::fprintf(stderr, "inkling2 helper bytes: returned=%llu full_row=%llu\n",
                          (unsigned long long) fx->returned_bytes(), (unsigned long long) fx->full_row_bytes());
+            std::fprintf(stderr, "inkling2 helper x bytes: uploaded=%llu full=%llu\n",
+                         (unsigned long long) fx->uploaded_bytes(), (unsigned long long) fx->full_x_bytes());
         }
     }
     return 0;

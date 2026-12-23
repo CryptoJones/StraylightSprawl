@@ -2,6 +2,14 @@
 
 Mirrors the open items in the [Issues tab](https://github.com/CryptoJones/StraylightSprawl/issues). Keep the two in sync.
 
+## [#24] perf(hetero): transfer hygiene — meta prefix, q8_1 x upload, pinned async fills (P3)
+
+**Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/24 · **Status:** resolved (fixed by PR #27; GPU A/B parked) · **Found:** 2026-12-23 on ronin28 (RTX 4060 Laptop 8 GB + Radeon Pro W5700 8 GB gfx1010 over Thunderbolt 3).
+
+Four separate commits: `STRATA_HELPER_CAP_Q8_1_X` host `block_q8_1` x upload (36 bytes per 32 elements vs FP32 4 bytes each, ~3.56x smaller by design arithmetic), `STRATA_HELPER_CAP_USED_PREFIX` used-prefix meta uploads plus reduced-row D2H, `STRATA_HELPER_CAP_ASYNC_FILL` pinned fill ring and fill stream, and `STRATA_HELPER_VERIFY_SLOT=1` opt-in for the whole-slot startup read-back. `--stats` prints returned/full-row and uploaded/full-x counters so each commit can be A/B'd separately. Workers with a shorter ABI tail keep the old FP32/full-meta/synchronous path; the P4b Q8_1+dp4a device kernels and SDWA-off FP32 fallback are unchanged.
+
+**Measured:** CPU ctest mirror 47 tests (46 passed, `expert_multi_test` skipped), gfx1010 HIP compile of both helper libraries plus `strata_engine`/`helper_abi_test` against the CPU-reference worker, no device launch. **Unmeasured:** GPU A/B, Thunderbolt byte rates, warm decode tok/s and E2E token parity are parked behind the W5700 queue; no performance gain is claimed.
+
 ## [#22] Thread ExpertGeom through the helper open path
 
 **Issue:** https://github.com/CryptoJones/StraylightSprawl/issues/22 · **Status:** resolved (fixed by PR #23) · **Found:** 2026-12-23 on ronin28.

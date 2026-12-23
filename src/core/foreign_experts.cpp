@@ -3,11 +3,13 @@
 #include "strata/core/remote_expert_opt.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/q8_1_host.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(_WIN32)
@@ -18,12 +20,19 @@
 
 namespace strata::core {
 namespace {
+bool env_flag(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] == '1';
+}
+
 std::string trimmed(const char* buf) {
     std::string s(buf);
     while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
     return s;
 }
 }  // namespace
+
+bool ForeignExperts::verify_slot_enabled() { return env_flag("STRATA_HELPER_VERIFY_SLOT"); }
 
 // ---------------------------------------------------------------- HelperWorkerLibrary
 HelperWorkerLibrary::~HelperWorkerLibrary() {
@@ -155,6 +164,8 @@ void ForeignExperts::close() {
     n_embd_ = n_ff_ = max_tokens_ = k_ = cap_ = 0;
     gu_types_.clear();
     d_types_.clear();
+    q8_x_.clear();
+    q8_row_bytes_ = 0;
     owned_.clear(); primary_owned_.clear(); primary_res_.clear();
     primary_layers_ = primary_experts_ = primary_resident_ = primary_hits_ = 0;
     group_of_.clear(); group_id_.clear(); slot_.clear(); start_.clear(); tok_.clear();
@@ -248,8 +259,9 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
     }
     // The only thing that says the worker holds the bytes it was given: read the first slot back.
     const auto& first = selected.front();
-    if (call_failed(api.verify_slot(dev_, table_.slot_of(first.first, first.second), source.blob(first.first, first.second),
-                                    (int64_t) lay.blob_bytes(first.first), errbuf_, sizeof errbuf_), "verify", err)) {
+    if (verify_slot_enabled() &&
+        call_failed(api.verify_slot(dev_, table_.slot_of(first.first, first.second), source.blob(first.first, first.second),
+                                   (int64_t) lay.blob_bytes(first.first), errbuf_, sizeof errbuf_), "verify", err)) {
         close(); return false;
     }
     for (const auto& pair : selected) claimed[(size_t) pair.first * (size_t) experts + (size_t) pair.second] = 1;
@@ -260,6 +272,9 @@ bool ForeignExperts::open(std::shared_ptr<HelperWorkerLibrary> lib, int device, 
     tok_.reserve((size_t) cap_); original_row_.reserve((size_t) cap_);
     computed_ = launched_layers_ = 0;
     returned_bytes_ = full_row_bytes_ = 0;
+    uploaded_bytes_ = full_x_bytes_ = 0;
+    q8_row_bytes_ = (n_embd_ % 32 == 0) ? (int64_t) strata::kernels::q8_1_row_bytes(n_embd_) : 0;
+    if (q8_row_bytes_ > 0) q8_x_.resize((size_t) max_tokens_ * (size_t) q8_row_bytes_);
     return true;
 }
 
@@ -360,8 +375,9 @@ bool ForeignExperts::open_custom(
         if (idx == 0) first_stage = stage;
     }
     const auto& first = slots.front();
-    if (call_failed(api.verify_slot(dev_, table_.slot_of(first.layer, first.expert), first_stage.data(), first.bytes,
-                                    errbuf_, sizeof errbuf_),
+    if (verify_slot_enabled() &&
+        call_failed(api.verify_slot(dev_, table_.slot_of(first.layer, first.expert), first_stage.data(), first.bytes,
+                                   errbuf_, sizeof errbuf_),
                     "verify", err)) {
         close();
         return false;
@@ -377,6 +393,9 @@ bool ForeignExperts::open_custom(
     original_row_.reserve((size_t) cap_);
     computed_ = launched_layers_ = 0;
     returned_bytes_ = full_row_bytes_ = 0;
+    uploaded_bytes_ = full_x_bytes_ = 0;
+    q8_row_bytes_ = (n_embd_ % 32 == 0) ? (int64_t) strata::kernels::q8_1_row_bytes(n_embd_) : 0;
+    if (q8_row_bytes_ > 0) q8_x_.resize((size_t) max_tokens_ * (size_t) q8_row_bytes_);
     return true;
 }
 
@@ -509,6 +528,16 @@ bool ForeignExperts::begin(int64_t layer, const float* x, const int32_t* ids, in
     launch.layer = layer;
     launch.n_tok = n_tok;
     launch.x = x;
+    const bool q8_upload = (lib_->caps() & STRATA_HELPER_CAP_Q8_1_X) != 0 && native_ && q8_row_bytes_ > 0;
+    if (q8_upload) {
+        strata::kernels::quantize_q8_1_rows_host(x, n_tok, n_embd_, q8_x_.data());
+        launch.q8_x = q8_x_.data();
+        launch.q8_x_bytes = n_tok * q8_row_bytes_;
+        uploaded_bytes_ += (uint64_t) launch.q8_x_bytes;
+    } else {
+        uploaded_bytes_ += (uint64_t) n_tok * (uint64_t) n_embd_ * sizeof(float);
+    }
+    full_x_bytes_ += (uint64_t) n_tok * (uint64_t) n_embd_ * sizeof(float);
     launch.n_groups = (int32_t) group_id_.size();
     launch.slot = slot_.data();
     launch.start = start_.data();

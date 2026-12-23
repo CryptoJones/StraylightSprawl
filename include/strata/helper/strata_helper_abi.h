@@ -33,6 +33,13 @@ extern "C" {
 #define STRATA_HELPER_ENTRY_SYMBOL "strata_helper_api_v1"
 #define STRATA_HELPER_CAP_REDUCE 1u
 #define STRATA_HELPER_CAP_PIPELINE 2u
+#define STRATA_HELPER_CAP_Q8_1_X 4u
+#define STRATA_HELPER_CAP_USED_PREFIX 8u
+#define STRATA_HELPER_CAP_ASYNC_FILL 16u
+/* CAP_USED_PREFIX: the worker uploads only the used prefix of group metadata and
+ * returns reduced results from a prefix-sized staging buffer, never a full-cap
+ * copy.  CAP_ASYNC_FILL: fill_slot() stages into pinned memory and queues the
+ * H2D on a fill stream; verify_slot()/read_slot()/begin() order against it. */
 
 /* One open device of one worker: opaque to the engine. */
 typedef struct strata_helper_device strata_helper_device;
@@ -63,6 +70,13 @@ typedef struct strata_helper_launch {
     /* the layer's native format (ignored when the open was not native) */
     int32_t gu_type;             /* ggml type of gate/up */
     int32_t d_type;              /* ggml type of down */
+    /* Optional tail (STRATA_HELPER_CAP_Q8_1_X): ggml block_q8_1 activation rows,
+     * n_tok * (n_embd / 32) * 36 bytes.  A worker that advertises the cap uses
+     * these bytes for its H2D upload instead of quantizing `x` on the device;
+     * `x` remains valid for workers that keep the FP32 staging path.  Older
+     * workers read only the fields above and ignore this tail. */
+    const uint8_t* q8_x;
+    int64_t q8_x_bytes;
 } strata_helper_launch;
 
 /* Every function returns 0 on success; otherwise a non-zero code and a NUL-terminated message in err (cap bytes). */
@@ -79,7 +93,9 @@ typedef struct strata_helper_api {
                 char* err, size_t cap);
     void (*close)(strata_helper_device* dev);
 
-    /* Blocking: copy `bytes` of `host_blob` into `slot`. */
+    /* Copy `bytes` of `host_blob` into `slot`.  With STRATA_HELPER_CAP_ASYNC_FILL the worker stages the
+     * blob in pinned memory and queues the H2D on its fill stream; verify_slot(), read_slot() and begin()
+     * order against that stream before they touch the arena. */
     int (*fill_slot)(strata_helper_device* dev, int32_t slot, const uint8_t* host_blob, int64_t bytes,
                      char* err, size_t cap);
     /* Blocking: read `slot` back and compare with `host_blob` byte for byte; non-zero if they differ. */

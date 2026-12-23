@@ -52,6 +52,8 @@ public:
     virtual double gib() const = 0;                ///< device memory the cache takes
     virtual uint64_t returned_bytes() const = 0;   ///< bytes of packed rows returned
     virtual uint64_t full_row_bytes() const = 0;   ///< what full rows would have been
+    virtual uint64_t uploaded_bytes() const { return 0; }  ///< activation bytes sent to the helper
+    virtual uint64_t full_x_bytes() const { return 0; }    ///< unquantized activation bytes
     virtual double ms_begin() const = 0;           ///< host time in begin(), cumulative
     virtual double ms_wait() const = 0;            ///< host time waiting in finish(), cumulative
 
